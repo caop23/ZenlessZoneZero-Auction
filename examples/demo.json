@@ -1,0 +1,39 @@
+{
+  "title": "连续填充验算局",
+  "demo": true,
+  "complete": true,
+  "settings": {"rows": 10, "cols": 12, "prefix": true, "min_items": 1, "exclude": {}},
+  "catalog": [
+    {"id": "工业薄片", "category": "工业物资", "rarity": "C", "value": 50, "width": 1, "height": 1},
+    {"id": "音像芯片", "category": "音像文件", "rarity": "A", "value": 100, "width": 1, "height": 1},
+    {"id": "音像样本", "category": "音像文件", "rarity": "B", "value": 150, "width": 1, "height": 1},
+    {"id": "战术匣", "category": "战术装备", "rarity": "S", "value": 200, "width": 2, "height": 1},
+    {"id": "纵装药剂", "category": "工业物资", "rarity": "A", "value": 300, "width": 1, "height": 2},
+    {"id": "珠宝套件", "category": "珠宝饰品", "rarity": "B", "value": 400, "width": 2, "height": 2},
+    {"id": "纪念雕像", "category": "收藏纪念", "rarity": "Z", "value": 1500, "width": 3, "height": 2}
+  ],
+  "frames": [
+    {"id": "round1", "time": 0, "label": "第 1 回合 · 揭示轮廓", "marks": [{"row": 1, "col": 1, "width": 2, "height": 1, "rarity": "S"}], "clues": []},
+    {"id": "round2", "time": 11.6, "label": "第 2 回合 · 占用格数", "marks": [{"row": 1, "col": 3, "category": "音像文件"}],
+      "clues": [{"id": "count-cells", "kind": "cells", "where": {}, "value": 18}]},
+    {"id": "round3", "time": 24.25, "label": "第 3 回合 · 音像均价", "marks": [{"row": 1, "col": 11, "category": "音像文件"}, {"row": 1, "col": 4, "width": 3, "height": 2}],
+      "clues": [
+        {"id": "audio-average", "kind": "average", "where": {"categories": ["音像文件"]}, "value": "125.00"},
+        {"id": "audio-reveal", "kind": "all", "where": {"categories": ["音像文件"]}, "value": 2, "targets": [[1,3], [1,11]]},
+        {"id": "largest", "kind": "extreme", "metric": "area", "where": {}, "targets": [[1,4]]}
+      ]},
+    {"id": "settlement", "time": 39.4, "label": "结算 · 已确认全部藏品",
+      "marks": [
+        {"row": 1, "col": 1, "item_id": "战术匣", "category": "战术装备", "rarity": "S"},
+        {"row": 1, "col": 3, "item_id": "音像芯片", "width": 1, "height": 1, "category": "音像文件", "rarity": "A"},
+        {"row": 1, "col": 4, "item_id": "纪念雕像", "category": "收藏纪念", "rarity": "Z"},
+        {"row": 1, "col": 7, "item_id": "战术匣", "width": 2, "height": 1, "category": "战术装备", "rarity": "S"},
+        {"row": 1, "col": 9, "item_id": "工业薄片", "width": 1, "height": 1, "category": "工业物资", "rarity": "C"},
+        {"row": 1, "col": 10, "item_id": "工业薄片", "width": 1, "height": 1, "category": "工业物资", "rarity": "C"},
+        {"row": 1, "col": 11, "item_id": "音像样本", "width": 1, "height": 1, "category": "音像文件", "rarity": "B"},
+        {"row": 1, "col": 12, "item_id": "工业薄片", "width": 1, "height": 1, "category": "工业物资", "rarity": "C"},
+        {"row": 2, "col": 1, "item_id": "战术匣", "width": 2, "height": 1, "category": "战术装备", "rarity": "S"},
+        {"row": 2, "col": 3, "item_id": "工业薄片", "width": 1, "height": 1, "category": "工业物资", "rarity": "C"}
+      ], "clues": []}
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "reference": [1280, 588],
+  "tesseract": "",
+  "language": "chi_sim+eng",
+  "board": {"enabled": true, "region": [262, 128, 444, 372], "grid": [10, 12], "fill_min": 34, "color_fill_min": 31, "gap_min": 15},
+  "clues": {"enabled": true, "region": [849, 139, 247, 309]},
+  "catalog": {
+    "first_card": [823, 96, 168, 100],
+    "stride": [174, 107],
+    "rows": 4,
+    "cols": 2,
+    "clip_top": 94,
+    "clip_bottom": 440,
+    "category": [25, 5, 61, 21],
+    "glyph": [7, 5, 17, 21],
+    "icon": [11, 38, 51, 51],
+    "rarity_sample": [11, 40, 7, 33],
+    "price": [89, 65, 66, 21],
+    "price_fallback": [86, 62, 73, 26],
+    "shape_lattice": [130, 12, 5.5, 5.5, 5]
+  },
+  "capture": {"delay": 2, "pages": 1, "start": [1110, 392], "end": [1110, 174], "duration": 0.32, "settle": 0.85}
+}

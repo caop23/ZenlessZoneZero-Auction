@@ -1,0 +1,232 @@
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from ortools.sat.python import cp_model
+
+from auction import solver, valuation
+from auction.linear_bounds import packing_bounds
+from auction.price_lattice import counts_for_value
+from auction.replay_library import ReplayLibrary
+from auction.valuation_samples import verified_sample, video_match_key
+
+
+def item(key, price, grade="A", width=1, height=1):
+    return {"id": key, "category": "test", "rarity": grade, "value": price,
+            "width": width, "height": height}
+
+
+class ReferenceTests(unittest.TestCase):
+    def test_point_respects_adopted_clues_and_ignores_future_clues(self):
+        replay = {
+            "settings": {"rows": 1, "cols": 3},
+            "catalog": [item(str(i), 100 + i) for i in range(8)] + [item("rare", 9500, "Z")],
+            "frames": [
+                {"clues": [
+                    {"kind": "count", "value": 2},
+                    {"kind": "value", "value": 19999, "enabled": False},
+                ]},
+                {"clues": [{"kind": "value", "value": 205}]},
+            ],
+        }
+        more = valuation.estimate(replay, 0, 2)
+        self.assertLess(more["value"], 5000)
+        self.assertGreater(more["value"], 205)
+        self.assertLess(more["high"], 19000)
+        limited = valuation.solve_frame(replay, 1, 2, proof=False)
+        estimate = limited["estimate"]
+        self.assertEqual((estimate["low"], estimate["value"], estimate["high"]), (205, 205, 205))
+        self.assertEqual(limited["lower"]["status"], "NOT_REQUESTED")
+
+    def test_targeted_maximum_restricts_unseen_grades(self):
+        catalog = [item("a", 50), item("b", 100), item("z", 60000, "Z")]
+        frame = {"clues": [
+            {"kind": "count", "value": 2},
+            {"kind": "extreme", "metric": "rarity", "sample_metric": "value",
+             "value": 100, "targets": [[1, 2]]},
+        ]}
+        replay = {"settings": {"rows": 1, "cols": 2}, "catalog": catalog, "frames": [frame]}
+        result = valuation.estimate(replay, 0, 2)
+        self.assertEqual((result["low"], result["high"]), (150, 200))
+        self.assertGreaterEqual(result["value"], 150)
+
+    def test_mean_retains_price_lattice_and_impossible_group(self):
+        catalog = [item("low", 50), item("high", 100)]
+        frame = {"clues": [{"id": "mean", "kind": "average", "value": "66.67"}]}
+        replay = {"settings": {"rows": 1, "cols": 3}, "catalog": catalog, "frames": [frame]}
+        estimate = valuation.estimate(replay, 0, 2)
+        self.assertEqual(estimate["value"], 200)
+        self.assertEqual(estimate["mean_tables"], [{"id": "mean", "pairs": [(3, 200)]}])
+        frame["clues"][0]["where"] = {"categories": ["missing"]}
+        self.assertEqual(valuation.estimate(replay, 0, 2)["status"], "INFEASIBLE")
+
+    def test_repeated_prices_keep_only_reachable_counts_and_averages(self):
+        self.assertEqual(solver.average_pairs("200", 4, [100, 300]), [(2, 400), (4, 800)])
+        self.assertEqual(solver.average_pairs("150", 3, [100, 300]), [])
+        self.assertEqual(counts_for_value(5, 5, [2, 3, 7]), [2])
+        self.assertEqual(counts_for_value(0, 2, [0, 3, 7]), [0, 1, 2])
+
+    def test_affine_price_lattice_handles_large_scale_difference(self):
+        replay = {
+            "settings": {"rows": 2, "cols": 4},
+            "catalog": [item("cheap", 1), item("expensive", 9_999_999_999, width=2)],
+            "frames": [{"marks": [{"row": 2, "col": 3, "item_id": "expensive"}], "clues": [
+                {"kind": "cells", "where": {"areas": [1]}, "value": 6},
+                {"kind": "average", "value": "1428571429.29"},
+            ]}],
+        }
+        estimate = valuation.estimate(replay, 0, 2)
+        self.assertEqual(estimate["status"], "ESTIMATED")
+        self.assertEqual(estimate["value"], 10_000_000_005)
+
+    def test_prior_excludes_same_match_and_is_specific_to_the_venue(self):
+        identity = "sample.mp4|123|4|1"
+        digest = sha256(identity.encode()).hexdigest()[:24]
+        samples = {digest: {("Z", 3): [999]}, "other": {("S", 2): [100, 150]}}
+        with patch.object(valuation, "SETTLEMENTS", samples):
+            replay = {"videoMatch": identity, "settings": {}}
+            observed, prices, _ = valuation.select_prior(replay, 10, 12)
+            self.assertEqual(observed, [4])
+            self.assertEqual(prices, {("S", 2): {100: 1, 150: 1}})
+            self.assertEqual(valuation.select_prior({}, 10, 12), ((), {}, ()))
+            replay["settings"]["valuation_prior"] = "catalog"
+            self.assertEqual(valuation.select_prior(replay, 10, 12), ((), {}, ()))
+            replay["settings"]["valuation_prior"] = "rich"
+            self.assertEqual(valuation.select_prior(replay, 2, 2), ((), {}, ()))
+
+    def test_prior_prefers_similar_occupancy_inside_a_broad_weight_floor(self):
+        self.assertGreater(valuation.sample_weight(108, 28, 106, {"count": 28}),
+                           valuation.sample_weight(88, 28, 106, {"count": 28}))
+        self.assertGreater(valuation.sample_weight(88, 28, 0, {"cells": 90}),
+                           valuation.sample_weight(108, 28, 0, {"cells": 90}))
+        self.assertGreaterEqual(valuation.sample_weight(88, 28, 120, {"count": 120}), .2)
+
+    def test_fitted_interval_only_uses_space_left_by_known_placements(self):
+        catalog = [item("big", 4000, width=2, height=2), item("small", 100)]
+        frame = {"marks": [{"row": 1, "col": 2, "item_id": "big"}]}
+        replay = {"settings": {"rows": 2, "cols": 3}, "catalog": catalog, "frames": [frame]}
+        result = valuation.estimate(replay, 0, 2)
+        self.assertEqual((result["low"], result["value"], result["high"]), (4200, 4200, 4200))
+
+    def test_api_cache_ignores_notes_and_separates_changed_hard_evidence(self):
+        replay = {"settings": {"rows": 1, "cols": 2}, "catalog": [item("x", 117), item("y", 243)],
+                  "frames": [{"clues": [{"kind": "count", "value": 1}]},
+                             {"clues": [{"kind": "note", "text": "memo"}]},
+                             {"clues": [{"kind": "value", "value": 117}]}]}
+        first = valuation.solve_frame(replay, 0, 1, proof=False, use_cache=True)
+        again = valuation.solve_frame(replay, 1, 1, proof=False, use_cache=True)
+        narrowed = valuation.solve_frame(replay, 2, 1, proof=False, use_cache=True)
+        self.assertEqual(again["estimate"]["value"], first["estimate"]["value"])
+        self.assertTrue(again["estimate"]["cached"])
+        self.assertEqual(narrowed["estimate"]["value"], 117)
+        self.assertFalse(narrowed["estimate"].get("cached", False))
+
+    def test_large_palette_compresses_prices_without_losing_a_known_identity(self):
+        catalog = [item(str(price), price) for price in range(1, 1401)]
+        replay = {"settings": {"rows": 1, "cols": 2}, "catalog": catalog,
+                  "frames": [{"marks": [{"row": 1, "col": 1, "item_id": "1377"}]}]}
+        result = valuation.estimate(replay, 0, 2)
+        self.assertEqual(result["status"], "ESTIMATED")
+        self.assertEqual(result["known_value"], 1377)
+        self.assertGreater(result["price_buckets"], 0)
+        self.assertEqual(result["area_capacity"], 2)
+
+    def test_price_bands_keep_a_single_expensive_tail_out_of_cheap_pieces(self):
+        prices = [*range(100, 1500), 10**10]
+        bands = valuation.price_bands(prices)
+        self.assertEqual(bands[-1], [10**10])
+        self.assertEqual([price for band in bands for price in band], prices)
+        self.assertLessEqual(len(bands), valuation.MAX_PRICE_BUCKETS)
+
+    def test_shape_support_detects_gap_in_required_prefix(self):
+        replay = {"settings": {"rows": 1, "cols": 3}, "catalog": [item("long", 100, width=2)],
+                  "frames": [{"marks": [{"row": 1, "col": 2, "item_id": "long"}]}]}
+        self.assertEqual(valuation.estimate(replay, 0, 2)["status"], "INFEASIBLE")
+        replay["settings"]["prefix"] = False
+        self.assertEqual(valuation.estimate(replay, 0, 2)["value"], 100)
+
+
+class PackingTests(unittest.TestCase):
+    def test_factorized_endpoints_and_witnesses_respect_clue_only_anchors(self):
+        replay = {
+            "settings": {"rows": 2, "cols": 3},
+            "catalog": [item("small", 20), item("red", 90, "Z", width=2),
+                        item("green", 60, "C", height=2), item("rare", 110, "Z")],
+            "frames": [{"clues": [
+                {"kind": "count", "value": 3},
+                {"kind": "all", "where": {"ids": ["red"]}, "value": 1, "targets": [[1, 2]]},
+                {"kind": "extreme", "metric": "value", "targets": [[1, 2]]},
+            ]}],
+        }
+        direct = solver.Warehouse(replay, 0, compact=True)
+        factored = solver.solve_frame(replay, 0, 2)
+        for label, maximize in (("lower", False), ("upper", True)):
+            end = factored[label]
+            expected = solver.endpoint(direct, maximize, 2)
+            self.assertEqual(end["status"], "OPTIMAL")
+            self.assertEqual(end["outer"], expected["outer"])
+            self.assertEqual(end["value"], sum(piece["value"] for piece in end["layout"]))
+            self.assertEqual(len(end["layout"]), 3)
+            anchored, = [piece for piece in end["layout"] if piece["row"] == 1 and piece["col"] == 2]
+            self.assertEqual(anchored["id"], "red")
+            self.assertEqual(sum(piece["id"] == "red" for piece in end["layout"]), 1)
+            self.assertLessEqual(max(piece["value"] for piece in end["layout"]), 90)
+
+    def test_lp_certificate_rounds_to_safe_integer_bounds(self):
+        box = cp_model.CpModel()
+        count = box.new_int_var(0, 10, "count")
+        active = box.new_bool_var("clue")
+        box.add_assumption(active)
+        box.add(5 <= 3 * count).only_enforce_if(active)
+        box.add(3 * count <= 10)
+        interval = packing_bounds(box, {count.index: 1}, ("lower", "upper"), 1)
+        self.assertEqual((interval["lower"]["outer"],interval["upper"]["outer"]), (2, 3))
+
+
+class SettlementTests(unittest.TestCase):
+    def setUp(self):
+        self.source = {"name": "settlement.mp4", "bytes": 100, "modified": 41, "match": 1}
+        self.replay = {
+            "title": "Sample", "videoMatch": video_match_key(self.source),
+            "catalog": [item("long", 100, "S", width=2), item("single", 80, "A")],
+            "frames": [{"id": "finish", "marks": [{"row": 1, "col": 1, "item_id": "long"},
+                                                 {"row": 1, "col": 3, "item_id": "single"}]}],
+            "settlement": {"value": 180, "use_for_prior": True, "frame_id": "finish"},
+        }
+
+    def test_archived_samples_follow_current_replay_revision_and_exclude_self(self):
+        key = sha256(self.replay["videoMatch"].encode()).hexdigest()[:24]
+        with TemporaryDirectory() as directory:
+            library = ReplayLibrary(Path(directory)/"library.sqlite3")
+            payload = {"replay": self.replay}
+            saved = library.save(self.source, payload, [], None)
+            samples = library.valuation_samples()
+            self.assertEqual(samples, {key: {("A", 1): [80], ("S", 2): [100]}})
+            self.assertEqual(valuation.select_prior(self.replay, 10, 12, additional_samples=samples)[0],
+                             valuation.select_prior({"settings": {"valuation_prior": "rich"}}, 10, 12)[0])
+            self.assertEqual(library.get(saved["id"])["payload"]["replay"]["settlement"]["value"], 180)
+            self.replay["settlement"]["value"] = 700
+            updated = library.save(self.source, payload, [], None, saved["id"], saved["revision"])
+            self.assertEqual(library.valuation_samples(), {})
+            self.assertIn("合计 180", updated["valuation_sample_error"])
+            self.assertEqual(library.get(saved["id"])["payload"]["replay"]["settlement"]["value"], 700)
+
+    def test_full_board_calibration_requires_identity_geometry_and_value(self):
+        self.assertEqual(verified_sample(self.replay), {("A", 1): [80], ("S", 2): [100]})
+        mark = self.replay["frames"][0]["marks"][1]
+        mark["col"] = 2
+        with self.assertRaisesRegex(ValueError, "重叠"):
+            verified_sample(self.replay)
+        mark["col"] = 4
+        with self.assertRaisesRegex(ValueError, "空格"):
+            verified_sample(self.replay)
+        mark["col"] = 3
+        del mark["item_id"]
+        with self.assertRaisesRegex(ValueError, "绑定"):
+            verified_sample(self.replay)
+
+
+if __name__ == "__main__":
+    unittest.main()
