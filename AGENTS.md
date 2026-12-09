@@ -33,7 +33,8 @@
 ## D. 本机数据与归档
 
 - 私人运行数据放在 `.runtime/`。`auction-lab-session.json` 保存当前工作区和计算结果，`auction-lab-library.sqlite3` 独立保存分局归档，`auction-lab-last-catalog.json` 保存最近一次图鉴采集草稿。保留已有校对、图鉴 ID、归档状态和计算数据。
-- 源录屏可放在 `recordings/`。移动录屏时保留文件名、大小和修改时间，维持它们与归档键的对应关系。截图、导出回放、真实图鉴和包含本机信息的诊断可存入已忽略的 `private/`、`.runtime/` 或 `.temp/`。`docs/` 中两份本机迁移和接手笔记按文件名忽略。公开复现优先使用合成输入。
+- 版本化图鉴位于 [`data/auction-catalog.json`](data/auction-catalog.json)，使用「藏品图鉴」页的 JSON 导入和导出格式。核对更新时保留已有条目 ID。截图、导出回放、图鉴采集草稿和包含本机信息的诊断可存入已忽略的 `private/`、`.runtime/` 或 `.temp/`。
+- 源录屏可放在 `recordings/`。移动录屏时保留文件名、大小和修改时间，维持它们与归档键的对应关系。`docs/` 中两份本机迁移和接手笔记按文件名忽略。公开复现优先使用合成输入。
 
 ## E. 运行中的实验台
 
