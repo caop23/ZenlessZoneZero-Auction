@@ -112,7 +112,7 @@ def _load_live_draft(path, revision, library):
     replay = payload.get("replay") or {}
     if replay.get("catalog") and replay.get("frames") and replay.get("boardEvidenceVersion",0)<2:
         try:
-            return refresh(payload,library.valuation_samples())
+            return refresh(payload,library.reference_samples())
         except (KeyError,ValueError,TypeError,OSError):
             # Older drafts may include screenshots or edits unsuitable for
             # reanalysis. They must still open with their original evidence.
@@ -466,7 +466,7 @@ class Handler(BaseHTTPRequestHandler):
             mode = data.get("mode", "proof")
             if mode not in ("reference", "proof"):
                 raise ValueError("未知计算模式")
-            archive_samples = self.server.library.valuation_samples()
+            archive_samples = self.server.library.reference_samples()
             return valuation.solve_frame(replay, index, seconds, proof=mode == "proof", use_cache=True,
                                          additional_samples=archive_samples)
         if path == "/api/capture":

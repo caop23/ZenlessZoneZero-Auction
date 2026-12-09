@@ -912,7 +912,7 @@ def monitor(config, library, output, stop, messages, commands, manual, ability_c
             recorder.close()
             if recorder.sync(game.replay):
                 save_draft()
-        game = LiveRound({**config,"character":"auto"}, library.valuation_samples())
+        game = LiveRound({**config,"character":"auto"}, library.reference_samples())
         output = live_path(output.parent)
         source = live_source(output)
         held_notices.clear()
@@ -931,7 +931,7 @@ def monitor(config, library, output, stop, messages, commands, manual, ability_c
 
         library = ReplayLibrary(library)
         output.parent.mkdir(parents=True, exist_ok=True)
-        game = LiveRound(config, library.valuation_samples())
+        game = LiveRound(config, library.reference_samples())
         api = capture.win32()
         hwnd = config["window"]
         captures = 0

@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 import sqlite3
 from zlib import compress, decompress
@@ -51,6 +52,24 @@ class ReplayLibrary:
                 WHERE json_type(meta, '$.valuation_sample') = 'object'
             """)]
         return {row["key"]: {(grade, area): values for grade, area, values in row["groups"]} for row in rows}
+
+    def reference_samples(self):
+        """Use the public snapshot for absent matches; local revisions take precedence."""
+        path = Path(__file__).resolve().parents[1] / "data/replays/valuation-samples.json"
+        if not path.is_file():
+            return self.valuation_samples()
+        groups = json.loads(path.read_bytes())
+        with self.connect() as db:
+            for (meta,) in db.execute("SELECT meta FROM replays"):
+                entry = json.loads(meta)
+                key = sample_identity(video_match_key(entry["source"]))
+                sample = entry.get("valuation_sample")
+                if sample is None:
+                    groups.pop(key, None)
+                else:
+                    groups[key] = sample["groups"]
+        return {key: {(grade, area): values for grade, area, values in rows}
+                for key, rows in groups.items()}
 
     def get(self, replay_id):
         if not re.fullmatch(r"[a-f0-9]{24}", replay_id):
