@@ -4,7 +4,7 @@ from math import isfinite
 
 import numpy as np
 
-from . import category_reveal, solver, vision, ye_inference
+from . import category_reveal, solver, vision, ye_delta, ye_inference, ye_screen
 from .reveal_history import RecessHistory, covered_tiles, recessed_cells, restore_reveal_evidence
 
 
@@ -139,6 +139,63 @@ def skill_roster(images, profile, category, changes, known):
     if changes.keys() <= origins and accounted.all():
         return sorted(origins)
     return None
+
+
+def manual_board_rule(frames, turn, category, known, templates, profile):
+    """Recheck stored in-play photographs available when the player names a reveal."""
+    entered = next((f["time"] for f in frames if
+                    f.get("yeSkill", {}).get("currentRound") == turn), None)
+    previous = None
+    for frame in reversed(frames):
+        layout, picture = frame.get("boardLayout"), frame.get("image")
+        if (not layout or not picture or frame.get("purchaseEvidence") or frame.get("stageEvidence")
+                or frame.get("phase") not in ("board","purchase","public","auction")
+                or frame.get("yeSkill", {}).get("currentRound",0) > turn):
+            continue
+        if previous and (previous[0] - frame["time"] < .5 or previous[1] == picture):
+            continue
+        image = vision.decode_image(picture)
+        phase = vision.pictured_phase(vision.phase_crop(image))
+        if ye_screen.round_of(image) != turn or phase not in ("purchase","public","auction"):
+            continue
+        if phase == "purchase" and (entered is None or frame["time"] < entered + 1):
+            continue
+        if phase == "purchase" and ye_delta.round_purchase_count(image) != 1:
+            # A board during the reveal animation can still have unrevealed members.
+            if turn != 1 or not profile.get("board"):
+                continue
+            roster = ye_delta.opening_roster(image, profile, templates)
+            if not roster or any(item[-1] != category for item in roster):
+                continue
+        _, recessed = _skill_surface(image, layout)
+        dark = {(int(r)+1,int(c)+1) for r,c in zip(*np.nonzero(recessed))}
+        if previous and layout == previous[2]:
+            negative = dark & previous[3]
+            if negative:
+                break
+        previous = frame["time"], picture, layout, dark
+    else:
+        return None
+    rows, cols = layout["grid"]
+    board = {(r+1,c+1) for r in range(rows) for c in range(cols)}
+    if any(pos in negative and mark.get("category") == category for pos,mark in known.items()):
+        return None
+    for pos, mark in known.items():
+        if mark.get("category") and mark["category"] != category:
+            negative.add(pos)
+        if mark.get("cells") or (mark.get("width") and mark.get("height") and mark.get("outline") != "dashed"):
+            negative.update((pos[0]+r,pos[1]+c) for r,c in solver.item_cells(mark) if r or c)
+    allowed = board - negative
+    rule = {"kind":"reveal","where":{"categories":[category]},"targets":[],
+            "source":{"phase":"ability","character":"叶瞬光","skillRound":turn,
+                      "origin":"manual_board_review","boardTimes":[frame["time"],previous[0]]}}
+    if allowed <= known.keys():
+        rule.update(possible_anchors=[list(p) for p in sorted(allowed)],selection="all",
+                    text=f"第{turn}回合补录{category}，已核对全部可能起点")
+    else:
+        rule.update(excluded_anchors=[list(p) for p in sorted(negative)],
+                    text=f"第{turn}回合补录{category}，已核对部分排除位置")
+    return rule
 
 
 class YeSkill:

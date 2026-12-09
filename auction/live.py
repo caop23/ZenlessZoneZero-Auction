@@ -513,6 +513,16 @@ class LiveRound:
         if self.ye.changes:
             self.apply_deltas(frame,index,elapsed)
             frame["yeSkill"] = self.ye.snapshot()
+        manual_turn = second.get("manualSkillRound")
+        if manual_turn and manual_turn not in self.ye.complete:
+            row = self.ye.rounds[manual_turn-1]
+            rule = ye_skill.manual_board_rule(frames[:index],manual_turn,row["category"],
+                                             self.known_board,self.templates,self.profile)
+            if rule:
+                rule.update(id=uuid4().hex,enabled=True,reviewed=False)
+                if self.adopt_rule(frame,index,rule):
+                    self.ye.accept(rule)
+                    frame["yeSkill"] = self.ye.snapshot()
         category_update = categories != prior_categories
         if not (clues or frame["marks"] or board_changed or second.get("ability") or ye_board_changed or category_update):
             frames.pop()
@@ -800,11 +810,13 @@ def monitor(config, library, output, stop, messages, commands, manual, ability_c
             primed = primed_image = None
             record_single(reading, image, primed_at)
 
-    def skill_event(lines, image, elapsed, observed=None, raw=""):
+    def skill_event(lines, image, elapsed, observed=None, raw="", manual_turn=None):
         event = {"phase":"ability","phase_text":"叶瞬光 · 品类揭示","raw":raw,"warnings":[],"clues":[],
                  "ability":{"name":"叶瞬光 · 品类揭示","rows":lines}}
         if observed is not None:
             event["evidenceTime"] = round(observed,2)
+        if manual_turn is not None:
+            event["manualSkillRound"] = manual_turn
         record_scan(event,event,image,elapsed)
 
     def record_signals(events, elapsed):
@@ -901,7 +913,7 @@ def monitor(config, library, output, stop, messages, commands, manual, ability_c
                 if screens and game.ye.active:
                     screens.confirm_hero(output.stem)
                 if message:
-                    skill_event([message],None,elapsed)
+                    skill_event([message],None,elapsed,manual_turn=data.get("skillRound"))
                 publish("ability_reply",request=data.get("request"),yeSkill=game.ye.snapshot())
             except (TypeError,ValueError) as exc:
                 publish("ability_reply",request=data.get("request"),error=str(exc))

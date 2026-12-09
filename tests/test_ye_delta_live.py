@@ -1,7 +1,10 @@
 import unittest
 from unittest.mock import patch
+from contextlib import ExitStack
 
-from auction import live, solver
+import numpy as np
+
+from auction import live, solver, ye_skill
 
 
 class DeltaSessionTests(unittest.TestCase):
@@ -77,3 +80,40 @@ class DeltaSessionTests(unittest.TestCase):
         game.ye.record_delta(1,[(1,1,1,1,"","")])
         frame = self.commit(game,1.)
         self.assertEqual(frame["yeSkill"]["rounds"][0]["category"],"工业物资")
+
+    def test_manual_category_rechecks_prior_boards_at_submission_time(self):
+        game = self.game(False)
+        mark = {"row":1,"col":1,"width":1,"height":1,"category":"收藏纪念"}
+        game.known_board[1,1] = mark
+        layout = {"grid":[1,2],"reference":[200,100],"region":[0,0,200,100]}
+        frames = game.replay["frames"]
+        for t in (1.,3.,4.):
+            frames.append({"time":t,"marks":[mark] if t==1 else [],"clues":[],"phase":"public",
+                           "yeSkill":game.ye.snapshot(),"boardLayout":layout,"image":str(t) if t>1 else ""})
+        before = solver.inspect_cell(game.replay,2,1,2,1)
+        self.assertIn("badge",{item["id"] for item in before["proven"]})
+        game.manual_ye({"skillRound":1,"category":"收藏纪念"},5)
+        packet = {"phase":"ability","phase_text":"手动补录","raw":"","warnings":[],
+                  "ability":{"rows":[]},"clues":[],"manualSkillRound":1}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(ye_skill.vision,"decode_image"))
+            stack.enter_context(patch.object(ye_skill.vision,"phase_crop"))
+            stack.enter_context(patch.object(ye_skill.ye_screen,"round_of",return_value=1))
+            stack.enter_context(patch.object(ye_skill.vision,"pictured_phase",return_value="public"))
+            stack.enter_context(patch.object(ye_skill,"_skill_surface",return_value=(None,np.array([[False,True]]))))
+            frame = game.observe(packet,packet,None,5)
+            rule = frame["clues"][0]
+            self.assertEqual(rule["possible_anchors"],[[1,1]])
+            self.assertEqual(rule["source"]["boardTimes"],[3.,4.])
+            self.assertTrue(frame["analysisChanged"])
+            self.assertEqual(frame["yeSkill"]["rounds"][0]["board_status"],"complete")
+            # A single clear picture or a repeated copy cannot certify an exclusion.
+            for older in ([frames[0],frames[1]], [frames[0],frames[1],dict(frames[2],image="3.0")]):
+                self.assertIsNone(ye_skill.manual_board_rule(older,1,"收藏纪念",game.known_board,{},{}))
+            public = [dict(f,yeSkill={}) for f in frames[:3]]
+            self.assertEqual(ye_skill.manual_board_rule(public,1,"收藏纪念",game.known_board,{},{})["possible_anchors"],[[1,1]])
+            self.assertIsNone(ye_skill.manual_board_rule(public,2,"收藏纪念",game.known_board,{},{}))
+        self.assertEqual(frames[2]["yeSkill"]["rounds"][0]["category"],"")
+        after = solver.inspect_cell(game.replay,3,1,2,1)
+        self.assertNotIn("badge",{item["id"] for item in after["proven"]+after["unresolved"]})
+        self.assertEqual([x["id"] for x in solver.inspect_cell(game.replay,3,1,1,1)["proven"]],["badge"])
