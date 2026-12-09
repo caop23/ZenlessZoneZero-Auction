@@ -27,6 +27,7 @@ ALIASES = {
     "珠宝饰品": ("珠宝饰品",), "音像文件": ("音像文件", "音像档案"),
     "收藏纪念": ("收藏纪念",), "日用服饰": ("日用服饰", "服饰日用"),
 }
+RARITY_COLORS = {"绿":"C", "蓝":"B", "紫":"A", "黄":"S", "金":"S", "红":"Z"}
 
 # Geometry calibrated from the full 2560 × 1440 game window. The image is
 # processed at half resolution. Card rows are located anew in every frame.
@@ -465,7 +466,44 @@ def edge(image, x, y, span, depth, vertical, direction, background):
     return round(median(strengths), 1), sum(v >= 12 for v in strengths) / len(strengths), background - min(seam)
 
 
+def refine_panel_glyph(image, layout, mark, templates):
+    """Recheck a weak silhouette against the colored backing of its own panel."""
+    name = mark.get("category")
+    if (not name or not mark.get("rarity") or mark.get("confidence") != 1
+            or not mark.get("width") or not mark.get("height")
+            or (mark.get("glyph_score") or 0) >= .78 or len(templates)<2):
+        return
+    x,y,w,h = layout["region"]
+    rows,cols = layout["grid"]
+    sx,sy = w/cols,h/rows
+    cx = x+(mark["col"]-1+mark["width"]/2)*sx
+    cy = y+(mark["row"]-1+mark["height"]/2)*sy
+    chip = image.crop(tuple(map(round,(cx-.39*sx,cy-.42*sy,cx+.39*sx,cy+.42*sy))))
+    rgb = np.asarray(chip,dtype=np.int16)
+    backing = np.median(rgb,axis=(0,1))
+    if np.ptp(backing)<40 or (np.abs(rgb-backing).max(axis=2)<20).mean()<.45:
+        return
+    # A pale emblem lifts the backing's weakest channel, even when its
+    # luminance is close to that of a yellow panel. Keep away from the rim.
+    channel = int(np.argmin(backing))
+    contrast = rgb[:,:,channel]-backing[channel]
+    level = np.percentile(contrast,93)
+    if level<40:
+        return
+    mask = contrast > .40*level
+    if not .08 <= mask.mean() <= .55:
+        return
+    glyph = glyph_mask(Image.fromarray(mask.astype("uint8")*255))
+    winner,score = guess_category(glyph,templates)
+    if winner == name and score >= .78:
+        _,runner = guess_category(glyph,{k:v for k,v in templates.items() if k!=name})
+        if score-(runner or 0)>=.12:
+            mark.update(glyph=glyph,glyph_score=score)
+
+
 def scan_board(image, profile, templates):
+    from . import bright_board
+
     x, y, w, h = map(float, profile["board"]["region"])
     rows, cols = map(int, profile["board"]["grid"])
     if not (1 <= rows <= 10 and 1 <= cols <= 12 and w >= 60 and h >= 60):
@@ -481,6 +519,13 @@ def scan_board(image, profile, templates):
                          else profile["board"].get("color_fill_min", 31))
             if color is None or brightness < threshold:
                 continue
+            if color == "white" and brightness < 75:
+                inner = image.crop((round(left+.06*sx),round(top+.06*sy),
+                                    round(left+.94*sx),round(top+.94*sy)))
+                if np.percentile(np.asarray(inner).max(axis=2),98) < 90:
+                    # A neighbouring item can illuminate the shared edge.
+                    # Require evidence inside the slot before proposing gray.
+                    continue
             edges = {"l": edge(image, left, top, sy, sx, True, 1, brightness),
                      "r": edge(image, left + sx, top, sy, sx, True, -1, brightness),
                      "t": edge(image, left, top, sx, sy, False, 1, brightness),
@@ -536,34 +581,60 @@ def scan_board(image, profile, templates):
         mark = {"row": r + 1, "col": c + 1, "rarity": "" if color == "white" else color,
                 "category": category, "glyph": glyph, "glyph_score": score,
                 "confidence": round(strong, 2), "detected_width": width, "detected_height": height}
-        # A dashed colored tile reveals the anchor's quality while its footprint is hidden.
-        partial = width == height == 1 and color != "white" and dashed_tile(image, x+c*sx, y+r*sy, sx, sy)
-        if strong >= 0.70 and not partial:
+        if strong >= 0.70:
             mark.update(width=width, height=height)
         marks.append(mark)
+    bright = bright_board.read(image,[x,y,w,h],(rows,cols),templates)
+    if bright:
+        covered = {(r,c) for mark in bright
+                   for r in range(mark["row"],mark["row"]+mark["detected_height"])
+                   for c in range(mark["col"],mark["col"]+mark["detected_width"])}
+        marks = [m for m in marks if (m["row"],m["col"]) not in covered] + bright
+        marks.sort(key=lambda m:(m["row"],m["col"]))
+    for mark in marks:
+        if mark["detected_width"] == mark["detected_height"] == 1:
+            style = tile_border(image, x+(mark["col"]-1)*sx, y+(mark["row"]-1)*sy, sx, sy)
+            if style != "solid":
+                mark.pop("width", None)
+                mark.pop("height", None)
+                if style == "dashed":
+                    mark["outline"] = style
+        refine_panel_glyph(image,profile["board"],mark,templates)
     return marks
 
 
-def dashed_tile(image, x, y, w, h):
-    light = np.asarray(image.crop((max(0, round(x)-1), max(0, round(y)-1),
-                                   round(x+w)+2, round(y+h)+2))).max(axis=2)
-    # Follow the brightest border pixel along each side, excluding its corners.
+def tile_border(image, x, y, w, h):
+    rgb = np.asarray(image.crop((round(x),round(y),round(x+w),round(y+h))))
+    # A clipped yellow border can have R=G=255 in its strokes *and* its
+    # gaps. Inspect each scanline and color channel without mixing in fill
+    # or a neighbouring solid tile. Look for repeated strokes on three sides.
     dotted = 0
-    for strip in (light[:6], light[-6:], light.T[:6], light.T[-6:]):
-        margin = max(1, round(strip.shape[1] * .12))
-        levels = strip[:, margin:-margin].max(axis=0)
-        low, high = np.percentile(levels, (10, 90))
-        if high-low >= 20 and np.count_nonzero(np.diff(levels > (low+high)/2)) >= 3:
-            dotted += 1
-    return dotted >= 3
+    for side in (rgb,rgb[::-1],rgb.transpose(1,0,2),rgb.transpose(1,0,2)[::-1]):
+        margin = max(1,round(.11*side.shape[1]))
+        lines = side[:max(2,round(.14*side.shape[0])),margin:-margin]
+        if lines.shape[1] < 6:
+            continue
+        low,high = np.percentile(lines, (12,88), axis=1, keepdims=True)
+        strokes = lines >= (low+high)*.5
+        changes = np.count_nonzero(np.diff(strokes,axis=1),axis=1)
+        scores = ((high-low)[:,0,:] >= 23) & (changes >= 4) & (changes <= 10)
+        for i,channel in zip(*np.nonzero(scores)):
+            edges = np.flatnonzero(np.diff(strokes[i,:,channel]))
+            if np.diff(edges).max() <= .36*lines.shape[1]:
+                dotted += 1
+                break
+    return "dashed" if dotted >= 3 else "unclear" if dotted == 2 else "solid"
+
+
+def dashed_tile(image, x, y, w, h):
+    return tile_border(image, x, y, w, h) == "dashed"
 
 
 def selector_from_text(line):
     selector = {}
-    for name, aliases in ALIASES.items():
-        if any(alias in line for alias in aliases):
-            selector["categories"] = [name]
-            break
+    names = [name for name, aliases in ALIASES.items() if any(alias in line for alias in aliases)]
+    if names:
+        selector["categories"] = names
     quality = re.search(r"(?<![A-Z])([CBASZ])(?:级|品质|品质的)", line)
     area = re.search(r"占(?:据|格(?:恰好)?为)?(\d+)格(?:的)?(?:藏品|物品)", line)
     if quality:
@@ -574,12 +645,41 @@ def selector_from_text(line):
 
 
 def known_clue_subject(text):
-    subject = text.removeprefix("所有").removesuffix(",其").removesuffix("的")
-    return bool(re.fullmatch(
-        r"(?:(?:[CBASZ](?:级|品质)|占(?:据|格(?:恰好)?为)?\d+格(?:的)?|本局|盲盒内)?"
-        r"(?:藏品|物品))", subject)
-        or any(subject in (alias + "藏品", alias + "类藏品")
-               for spellings in ALIASES.values() for alias in spellings))
+    subject = text.removeprefix("所有").removeprefix("全部").removesuffix(",其").removesuffix("的")
+    if not re.search(r"(?:藏品|物品)$", subject):
+        return False
+    qualifier = subject[:-2]
+    if re.fullmatch(r"[CBASZ](?:级|品质)|占(?:据|格(?:恰好)?为)?\d+格的?|本局|本场|盲盒内|", qualifier):
+        return True
+    names = qualifier.removesuffix("品类下").removesuffix("类")
+    aliases = {alias for spellings in ALIASES.values() for alias in spellings}
+    return all(name in aliases for name in re.split(r"、|,|和|及|与",names))
+
+
+def known_reveal_subject(subject, extreme, terms):
+    # Examine the whole qualifier. A partial OCR sentence must not silently
+    # turn an unknown subset into an unrestricted warehouse constraint.
+    if extreme:
+        for word in sorted(terms["extreme_" + extreme],key=len,reverse=True):
+            if word in subject:
+                subject = subject.replace(word+"的", "", 1) if word+"的" in subject else subject.replace(word, "", 1)
+                break
+    return known_clue_subject(subject)
+
+
+def body_fact(clue):
+    """Whether this parsed card has a quantitative condition independent of its location."""
+    return (clue["kind"] in {"count", "cells", "value", "average"} or
+            clue["kind"] == "extreme" and ("maximum" in clue or clue.get("sample_metric") in ("value","area")))
+
+
+def card_terms(clue):
+    """Distinguish different readings of a card, ignoring layout and punctuation."""
+    fields = {k:clue[k] for k in ("kind","where","value","metric","sample_metric","maximum",
+                                   "selection","revealed","reveal_count") if k in clue}
+    if not body_fact(clue) and not clue.get("revealed"):
+        fields["text"] = re.sub(r"\s+", "", clue.get("raw",clue.get("text",""))).rstrip("。.!！")
+    return fields
 
 
 CLUE_TERMS = {
@@ -618,13 +718,56 @@ def parse_clues(text, *, strict=False, custom=None):
         line = re.sub(r"\s+", "", source).strip()
         if len(line) < 5:
             continue
+        # Only normalize a color used as a grade qualifier, never item names,
+        # unknown subjects, or arbitrary OCR text. Keep the original evidence.
+        line = re.sub(r"([绿蓝紫黄金红])色(?:品质)?的?(?=藏品|物品)",
+                      lambda m: RARITY_COLORS[m[1]]+"级", line)
+        grade_outline = re.fullmatch(
+            r"(?:已)?(?:显示|展示|揭示)?(?:所有|全部)([CBASZ])(?:级|品质)(?:的)?(?:藏品|物品)的?轮廓[。.!]?", line)
+        if grade_outline:
+            guesses.append({"kind":"reveal","selection":"all","revealed":["shape"],"targets":[],
+                            "where":{"rarities":[grade_outline[1]]},"text":source})
+            continue
+        grade_area = re.fullmatch(
+            r"(?:所有|全部)?([CBASZ])(?:级|品质)的?(?:藏品|物品)(?:一共|总共|共)?"
+            r"(?:占用|占据|占|有)(\d+)格[。.!]?",line)
+        if grade_area:
+            guesses.append({"kind":"cells","where":{"rarities":[grade_area[1]]},
+                            "value":int(grade_area[2]),"text":source})
+            continue
         where = selector_from_text(line)
         extreme = next((metric for metric in ("area", "rarity", "value")
                         if any(word in line for word in terms["extreme_" + metric])), None)
+        highest_grade = re.fullmatch(
+            r"(?:(.*?)(?:的)?)?最高品质(?:为|是|:|=)([CBASZ]级?|[绿蓝紫黄金红]色?)[。.!]?", line)
+        if highest_grade:
+            subject, token = highest_grade.groups()
+            grade = RARITY_COLORS.get(token[0],token[0])
+            # Even when OCR loses the subject, an observed top-rank item in
+            # any subset establishes a red item in the warehouse. A lower
+            # scoped maximum cannot establish a ceiling across the whole board.
+            if ((not subject and (not strict or grade=="Z")) or subject in ("本局","本场") or
+                    (subject and known_clue_subject(subject))):
+                guesses.append({"kind":"extreme", "metric":"rarity", "where":selector_from_text(subject or ""),
+                                "targets":[], "maximum":grade, "text":source})
+            continue
+        maximum = re.fullmatch(r"(.+?(?:藏品|物品))的(最高价值|最大占格数)(?:为|是|:|=)(\d{1,3}(?:,\d{3})+|\d+)(格)?[。.!]?", line)
+        if maximum and known_clue_subject(maximum[1]):
+            metric = "value" if maximum[2]=="最高价值" else "area"
+            if not maximum[4] or metric=="area":
+                guesses.append({"kind":"extreme", "metric":metric, "where":selector_from_text(maximum[1]), "targets":[],
+                                "maximum":int(maximum[3].replace(",","")), "text":source})
+            continue
+        per_cell = re.fullmatch(r"(.+?(?:藏品|物品))(?:的)?占格每格的均价(?:为|是|:|=)(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?[。.!]?",line)
+        if per_cell and known_clue_subject(per_cell[1]):
+            guesses.append({"kind":"average","metric":"per_cell","where":selector_from_text(per_cell[1]),
+                            "value":per_cell[2].replace(",","")+(per_cell[3] or ""), "text":source})
+            continue
         sample = re.fullmatch(
             r"随机(?:抽取|显示)?1件(?P<scope>.+?(?:藏品|物品))的(?P<metric>价值|占格数)"
-            r"(?:为|是|:|=)(?P<value>\d{1,3}(?:,\d{3})+|\d+)(?:格)?[。.!]?", line)
-        if sample and extreme and any(word in sample["scope"] for word in terms["extreme_" + extreme]):
+            r"(?:为|是|:|=)(?P<value>\d{1,3}(?:,\d{3})+|\d+)(?P<unit>格)?[。.!]?", line)
+        if (sample and extreme and known_reveal_subject(sample["scope"],extreme,terms)
+                and (not sample["unit"] or sample["metric"]=="占格数")):
             guesses.append({"kind":"extreme", "metric":extreme, "where":where, "targets":[],
                             "sample_metric":"value" if sample["metric"]=="价值" else "area",
                             "value":int(sample["value"].replace(",", "")), "text":source})
@@ -632,19 +775,44 @@ def parse_clues(text, *, strict=False, custom=None):
         for metric, labels in metrics:
             match = re.search(r"(?:" + labels + r")(?:为|是|:|=)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?![\d,]|\.\d)", line)
             if match:
-                if strict and (not known_clue_subject(line[:match.start()])
-                               or not re.fullmatch(r"(?:件|格)?[。.!]?", line[match.end():])):
-                    break
+                if strict:
+                    suffix = {"count":r"件?", "cells":r"格?"}.get(metric,"") + r"[。.!]?"
+                    if not known_clue_subject(line[:match.start()]) or not re.fullmatch(suffix,line[match.end():]):
+                        break
                 value = match[1].replace(",", "")
                 if metric == "average" or value.isdigit():
                     guesses.append({"kind": metric, "where": where,
                                     "value": value if metric == "average" else int(value), "text": source})
                 break
         else:
+            # Explicit named scopes only. A random sample or a grade-qualified
+            # subset cannot close the whole category.
+            aliases = {alias:name for name,words in ALIASES.items() for alias in words}
+            label = "(?:"+"|".join(map(re.escape,aliases))+")"
+            identity = re.fullmatch(r"(?:已)?(?:揭示|显示|展示)(?:全部|所有)?("+label+
+                "(?:(?:、|,|和|与)"+label+")*)"+r"(?:品类下|品类|类)?(?:全部|所有)?(?:藏品|物品)?的完整信息[。.!]?",line)
+            if identity:
+                for name in dict.fromkeys(aliases[v] for v in re.split(r"、|,|和|与",identity[1])):
+                    guesses.append({"kind":"reveal","selection":"all","revealed":["identity"],
+                                    "where":{"categories":[name]},"targets":[],"text":source})
+                continue
+            disclosed = re.fullmatch(r"已(?:揭示|显示)(.+?)品类下(?:全部|所有)(?:藏品|物品)的"
+                                      r"((?:品质|昌质|轮廓|品类|类型)(?:(?:、|,|和|及|与)(?:品质|轮廓|品类|类型))*)(?:信息)?[。.!]?", line)
+            if disclosed and known_clue_subject(disclosed[1]+"藏品"):
+                for name in selector_from_text(disclosed[1]).get("categories",[]):
+                    guesses.append({"kind":"all", "where":{"categories":[name]}, "value":None, "targets":[], "text":source})
+                continue
+            from .category_reveal import outline_subject
+            categories = where.get("categories", [])
+            if len(categories) == 1 and set(where) == {"categories"} and outline_subject(line, categories[0]):
+                fields = ["shape","rarity"] if "品质" in line else ["shape"]
+                guesses.append({"kind":"reveal","where":where,"targets":[],"revealed":fields,
+                                "selection":"all","text":source})
+                continue
             reveal = re.fullmatch(
                 r"(随机显示|显示|随机揭示|揭示)((?:\d+件)?[^。！？?]*?)(?:藏品|物品)的?"
                 r"((?:轮廓|品质|品类|类型|稀有度|完整信息)(?:(?:、|,|和|及|与)(?:轮廓|品质|品类|类型|稀有度|完整信息))*)[。.!]?", line)
-            if reveal:
+            if reveal and (not strict or known_reveal_subject(re.sub(r"^\d+件","",reveal[2])+"藏品",extreme,terms)):
                 fields = {"轮廓":"shape", "品质":"rarity", "稀有度":"rarity", "品类":"category",
                           "类型":"category", "完整信息":"identity"}
                 amount = re.match(r"(\d+)件", reveal[2])
@@ -657,16 +825,89 @@ def parse_clues(text, *, strict=False, custom=None):
                 if extreme:
                     clue["metric"] = extreme
                 guesses.append(clue)
-            elif extreme and "显示" in line and "?" not in line:
+            elif not strict and extreme and "显示" in line and "?" not in line:
                 guesses.append({"kind":"extreme", "metric":extreme, "where":where, "targets":[], "text":source})
-            elif where and all(word in line for word in terms["all"]):
+            elif not strict and where and all(word in line for word in terms["all"]):
                 guesses.append({"kind": "all", "where": where, "value": None, "targets": [], "text": source})
-            elif any(word in line for word in terms["note"]):
+            elif not strict and any(word in line for word in terms["note"]):
                 guesses.append({"kind": "note", "text": source})
     return guesses
 
 
 STAGE_LABELS = {"线索购买": "purchase", "公共线索": "public", "线索拍卖": "auction"}
+PHASE_TEXT = {phase: text for text, phase in STAGE_LABELS.items()}
+# Reference glyphs from the recording used by ui/frame-picker.js. All five
+# stages compete, including the visually similar two bidding stages.
+PHASE_MASKS = {
+    name:np.unpackbits(np.frombuffer(base64.b64decode(bits), dtype=np.uint8))[:780].reshape(15, 52).astype(bool)
+    for name, bits in {
+        "purchase":"AAAAAAAAAAAAAAAAAAAAAAAAAAARR/Pwf4ABHH8/4xgAP8/78jUAA5w0PyRAADvHw/5sAAGcfz/v+AAxx/P+HAAB/G8cJ/AAMOWSRmEAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "public":"AAAAAAAAAAAAAAAAAAAAAAAAAAAIgiEUfwAAiH8Rx/AAGMdz/P+AAQYyOcNAAAQH87x8AABIf7nH8AAMwCMcfwAB/GMfxvAAAEQDDlkAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "auction":"AAAAAAAAAAAAAAAAAAAAAAAAAAARR/EYPgABHH8f5/AAP4/74v+AA5w0GiPYADvHwf58AAOcfz9n4AAxx/Gi/4AB/G8aY/AAMOWTPmGAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "rush":"AAAAAAAAAAAAAAAAAAAAAAAAAAARhGOY/wADvH+7zNAAPm+P5vmAAf5o/A7YAB/H/qT/gAPk/+pO2AAWxo+k5wABYmnyT3AAM+z6ZM2AAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "final":"AAAAAAAAAAAAAAAAAAAAAAAAAAACAmOY/wABJG87zNAAEkeb5vmAAfzpPA/YAAMMsqT/gAAiSypO2AAyZLOk5wADdlsyT3AAH+USJM2AAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    }.items()}
+
+
+# Median strokes of the same five visible labels in the player's compressed
+# 16:9 recording. The top bar's yellow letters bleed into adjacent dark
+# pixels. These references retain their distinct characters at capture scale.
+RECORDED_PHASE_MASKS = {
+    name:np.unpackbits(np.frombuffer(base64.b64decode(bits),dtype=np.uint8))[:780].reshape(15,52).astype(bool)
+    for name,bits in {
+        "purchase":"AAAAAAAAAAAAAAAAAAAAAAAAAAATz/P8/4AD/P8/5/gAP8/79n+AA/7/P27AAD/n8/7/gAOc/z/v+AA/x/P+fwAD/v+873gAAEGQAEEAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "public":"AAAAAAAAAAAAAAAAAAAAAAAAAAAdh3E8fwABnP+/z/gAPsfz/P+AA+53P+/wAAzP+/5/AADcfznP8AAfx3P+fwAD/uO/7/gAAAAABBgAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "auction":"AAAAAAAAAAAAAAAAAAAAAAAAAAATz/G8/wAD/P8/7/gAP8/7/v+AA/7/H+fYAD/n8/79AAOc/z5v+AA/x/H+/wAD/v+/7/AAAEGBJEEAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "rush":"AAAAAAAAAAAAAAAAAAAAAAAAAAAzhvO4/wAD/P+/7/gAPu/77v2AA/5/v8/4AD/P+/z/gAP8+b/P+AA35fv8/wADfv++z/gAM8SSCMgAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "final":"AAAAAAAAAAAAAAAAAAAAAAAAAAA2RuO4/wADfn8/7/gAP++77v2AA/z7v8/4ADZus/z/gANm2z/P+AA/57P8/wAD/ntuz/gAAMQiCMAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    }.items()}
+
+
+def phase_crop(source):
+    w, h = source.size
+    return source.crop(tuple(round(v*scale) for v, scale in
+                       zip((347, 13, 399, 28), (w/640, h/360)*2))).resize((52, 15))
+
+
+def pictured_phase(title):
+    r, g, b = np.asarray(title, dtype=np.int16).transpose(2, 0, 1)
+    yellow = (g >= 98) & (r-b >= 45) & (g-b >= 29)
+    winners = set()
+    for brightness in (130, 175, 195):
+        ink = yellow & (r >= brightness)
+        if ink.sum() < 65:
+            continue
+        scores = sorted((((ink & ref).sum()/(ink | ref).sum(), name)
+                         for name, ref in PHASE_MASKS.items()), reverse=True)
+        (score, name), (runner, _) = scores[:2]
+        if score < .66 or score-runner < .075:
+            continue
+        if name in ("purchase", "auction"):
+            own = PHASE_MASKS[name]
+            other = PHASE_MASKS["auction" if name == "purchase" else "purchase"]
+            if ink[own & ~other].mean() - ink[other & ~own].mean() < .25:
+                continue
+        winners.add(name)
+    if winners:
+        return winners.pop() if len(winners) == 1 else ""
+    for brightness in (155,175,195,210):
+        ink = yellow & (r >= brightness)
+        if ink.sum() < 65:
+            continue
+        scores = sorted((((ink & ref).sum()/(ink | ref).sum(), name)
+                         for name, ref in RECORDED_PHASE_MASKS.items()), reverse=True)
+        (score, name), (runner, rival) = scores[:2]
+        if score < .80 or score-runner < .055:
+            continue
+        own, other = RECORDED_PHASE_MASKS[name], RECORDED_PHASE_MASKS[rival]
+        if ink[own & ~other].mean() - ink[other & ~own].mean() < .30:
+            continue
+        # All four characters must be legible. A popup can cover only one
+        # side of the label and leave the shared prefix or suffix intact.
+        hits, total = ink & own, ink | own
+        if all(hits[:,x:x+10].sum() >= .64 * total[:,x:x+10].sum() for x in (5,15,25,35)):
+            winners.add(name)
+    return winners.pop() if len(winners) == 1 else ""
 STAGE_CARD_SIZE = (446, 441)
 STAGE_CARD_STRIDE = 145
 
@@ -674,6 +915,9 @@ STAGE_CARD_STRIDE = 145
 def stage_title(source, profile):
     # The round and phase names are separate. Mask the yellow phase label so
     # the red countdown and neighboring white round text cannot enter OCR.
+    recognized = pictured_phase(phase_crop(source))
+    if recognized:
+        return (recognized, PHASE_TEXT[recognized]) if recognized in PHASE_TEXT else ("", "")
     width, height = source.size
     rect = [round(pos * scale) for pos, scale in zip((694, 26, 103, 29),
                                                     (width / 1280, height / 720) * 2)]
@@ -695,10 +939,22 @@ def stage_title(source, profile):
     return "", raw or plain
 
 
+def has_bid_card(panel):
+    """A red BID footer can outlast its auction stage title and green tick."""
+    for top in range(0, panel.height - 136, STAGE_CARD_STRIDE):
+        # Only sample the printed footer, never the clue icon (which may also be red).
+        r, g, b = np.asarray(panel.crop((24, top+111, 109, top+133)), dtype=np.int16).transpose(2, 0, 1)
+        if ((r > 95) & (r-g > 45) & (r-b > 45) & (2*r > 3*g)).mean() > .45:
+            return True
+    return False
+
+
 def stage_card_confirmed(card, phase):
     r, g, b = np.asarray(card.crop((358, 53, 442, 140)), dtype=np.int16).transpose(2, 0, 1)
     green = (g >= 145) & (g - r >= 55) & (g - b >= 35)
     if green.mean() < 0.13:
+        return False
+    if phase == "purchase" and has_bid_card(card):
         return False
     r, g, b = np.asarray(card.crop((19, 108, 118, 137)), dtype=np.int16).transpose(2, 0, 1)
     gold = (r >= 142) & (g >= 107) & (r - b >= 45) & (g - b >= 20)
@@ -718,11 +974,45 @@ def stage_card_text(chip, profile):
                      for band in bands)
 
 
+def native_card_lines(image, profile):
+    """Re-read each actual printed line, including short wrapped endings like 类。"""
+    rgb = np.asarray(image)
+    ink = (rgb.min(axis=2) > 195) | ((rgb[:,:,0] > 185) & (rgb[:,:,1] > 115) & (rgb[:,:,2] < 135))
+    rows = "".join("1" if n > 2 else "0" for n in ink.sum(axis=1))
+    lines = []
+    for band in re.finditer("1{4,}", rows):
+        columns = np.flatnonzero(ink[band.start():band.end()].any(axis=0))
+        lines.append(image.crop((max(0,int(columns[0])-1),max(0,band.start()-2),
+                                 min(image.width,int(columns[-1])+3),min(image.height,band.end()+2))))
+    if not 1 <= len(lines) <= 2:
+        return
+    for bright in (True, False):
+        words = []
+        for line in lines:
+            crop = Image.fromarray(np.asarray(line).max(axis=2)) if bright else line
+            # A single glyph and a full stop often disappear in page layout mode.
+            psm = 10 if line.width <= line.height * 1.8 else 7
+            prepared = ImageOps.expand(prepare_text(crop),border=12,fill=255)
+            words.append(run_ocr(ocr_executable(profile),png(prepared),profile.get("language","chi_sim+eng"),psm,""))
+        if all(word.strip() for word in words):
+            yield "\n".join(words)
+
+
 def parse_stage_text(raw, custom=None):
-    text = "".join(unicodedata.normalize("NFKC", raw).splitlines())
+    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", raw))
     # At this size OCR can read a white edge beside “所有” as 人.
     text = re.sub(r"^所有人(?=[CBASZ]级藏品)", "所有", text)
     text = text.replace("泸品", "藏品").replace("轮廊", "轮廓").replace("完玫信息", "完整信息")
+    # An observed OCR spelling in the fixed random-outline sentence. Keep raw
+    # unchanged as evidence and leave free-form notes untouched.
+    text = re.sub(r"^(随机显示\d+件藏品的)轮记([。.]?)$", r"\1轮廓\2", text)
+    text = re.sub(r"^(随机显示\d+件藏品的)轮[访席](?=[、,]品质和品类[。.]?$)",r"\1轮廓",text)
+    # These variants were checked against printed card faces. Keep substitutions
+    # inside complete, known sentences; neither a missing field nor a digit is inferred.
+    text = re.sub(r"^随机量示(?=\d+件藏品的品质和(?:品类|衣记)[。.]?$)", "随机显示", text)
+    text = re.sub(r"^(随机显示\d+件藏品的品质和)(?:轮席|衣记)([。.]?)$", r"\1轮廓\2", text)
+    text = re.sub(r"^(随机显示\d+件最高品质)器品的轮廓([。.]?)$", r"\1藏品的轮廓\2", text)
+    text = re.sub(r"^(随机1件占格最多)忧品(?=的价值为[\d,]+[。.]?$)", r"\1藏品", text)
     text = re.sub(r"(?<=\.\d\d)[。.]?,$", "。", text)
     return [] if "?" in text else parse_clues(text, strict=True, custom=custom)
 
@@ -785,19 +1075,24 @@ def scan_ability_record(source, profile, name):
             "raw": "\n".join(rows), "warnings": [] if rows else ["记录顶部尚未确认对应的角色头像。"]}
 
 
-def scan_stage_cards(source, image, profile):
+def scan_stage_cards(source, image, profile, *, purchase_slot=None, linked_text=False,native_body=None,expected_phase="purchase"):
     started = perf_counter()
     phase, title = stage_title(source, profile)
     title_ms = round((perf_counter() - started) * 1000, 2)
-    if not phase:
+    if not phase or (purchase_slot is not None and phase != expected_phase):
         return {"phase": "", "phase_text": title, "clues": [], "raw": "",
                 "warnings": ["当前画面未识别出三个线索阶段。"], "timing_ms": {"phase": title_ms, "cards": 0}}
     panel = crop(image, profile["clues"]["region"]).resize(STAGE_CARD_SIZE, Image.Resampling.LANCZOS)
+    if phase == "purchase" and has_bid_card(panel):
+        return {"phase": "", "phase_text": title, "clues": [], "confirmed_cards": [], "raw": "",
+                "warnings": ["阶段切换中，仍显示上一轮竞拍卡。"], "timing_ms": {"phase": title_ms, "cards": 0}}
     clues, lines, warnings, confirmed = [], [], [], []
     for index in range(1 if phase == "public" else 3):
+        if purchase_slot is not None and index != purchase_slot:
+            continue
         y = index * STAGE_CARD_STRIDE
         card = panel.crop((0, y, STAGE_CARD_SIZE[0], y + 143))
-        if not stage_card_confirmed(card, phase):
+        if not (phase=="purchase" and purchase_slot is not None and linked_text) and not stage_card_confirmed(card, phase):
             continue
         if phase == "public":
             stamp = ImageOps.expand(prepare_text(card.crop((18, 108, 119, 136))), border=12, fill=255)
@@ -822,22 +1117,53 @@ def scan_stage_cards(source, image, profile):
         source_info = {"phase":phase, "card":index+1}
         terms = profile["clues"].get("match_terms")
         recognized = observed_clues(raw, source_info, terms)
-        if all(clue.get("parse_status")=="unparsed" for clue in recognized):
-            # Read the source pixels before reference-height resampling loses small quality letters.
+        if all(clue["kind"] == "note" for clue in recognized):
+            # A downscaled or overbright card can look like a generic note.
+            # Read the game's source pixels before reference-height resampling.
             px, py, pw, ph = profile["clues"]["region"]
             rw, rh = profile["reference"]
-            bounds = ((px + 136*pw/446)*source.width/rw, (py + (y+14)*ph/441)*source.height/rh,
-                      (px + 436*pw/446)*source.width/rw, (py + (y+55)*ph/441)*source.height/rh)
-            native = source.crop((floor(bounds[0]), floor(bounds[1]), ceil(bounds[2]), ceil(bounds[3])))
-            readings = [native.resize((native.width * 2, native.height * 2), Image.Resampling.BICUBIC)]
+            bounds = ((px + 136*pw/446)*source.width/rw, (py + (y+10)*ph/441)*source.height/rh,
+                      (px + 436*pw/446)*source.width/rw, (py + (y+60)*ph/441)*source.height/rh)
+            native = native_body if native_body is not None else source.crop((floor(bounds[0]), floor(bounds[1]), ceil(bounds[2]), ceil(bounds[3])))
+            rgb = np.asarray(native)
+            for alternate in native_card_lines(native,profile):
+                parsed = observed_clues(alternate,source_info,terms)
+                if any(c["kind"]!="note" for c in parsed):
+                    raw,recognized = alternate,parsed
+                    break
+            if native_body is not None and all(c["kind"]=="note" for c in recognized):
+                # White and yellow lettering on a bright animated purchase
+                # card shares high red and green channels. Remove the grey face.
+                ink = Image.fromarray((np.minimum(rgb[:,:,0],rgb[:,:,1]) > 215).astype("uint8")*255)
+                if ink.getbbox():
+                    line = ImageOps.invert(ink.crop(ink.getbbox()))
+                    line = line.resize((line.width*2,line.height*2),Image.Resampling.LANCZOS)
+                    alt = run_ocr(ocr_executable(profile),png(ImageOps.expand(line,border=12,fill=255)),
+                                  profile.get("language","chi_sim+eng"),7,"")
+                    parsed = observed_clues(alt,source_info,terms)
+                    if any(c["kind"]!="note" for c in parsed):
+                        raw,recognized = alt,parsed
+            ink = (rgb.min(axis=2) > 200) | ((rgb[:,:,0] > 180) & (rgb[:,:,1] > 110) & (rgb[:,:,2] < 130))
+            readings = []
+            text_box = Image.fromarray(ink).getbbox()
+            if text_box:
+                l,t,r,b = text_box
+                bright = Image.fromarray(rgb.max(axis=2))
+                readings.append(bright.crop((max(0,l-2),max(0,t-2),min(r+2,bright.width),min(b+2,bright.height))))
+            readings.append(native.resize((native.width * 2, native.height * 2), Image.Resampling.BICUBIC))
             if "\n" in raw:
                 readings.append(chip)
             for reading in readings:
+                if any(c["kind"]!="note" for c in recognized):
+                    break
                 alternate = ocr(reading, profile, page=True)
                 second = observed_clues(alternate, source_info, terms)
-                if any(clue.get("parse_status")!="unparsed" for clue in second):
+                if any(clue["kind"] != "note" for clue in second):
                     raw, recognized = alternate, second
                     break
+                if all(clue.get("parse_status")=="unparsed" for clue in recognized) and any(
+                        clue.get("parse_status")!="unparsed" for clue in second):
+                    raw, recognized = alternate, second
         lines.append(raw)
         matched = sum(clue.get("parse_status") != "unparsed" for clue in recognized)
         confirmed.append({"card": index + 1, "raw": raw, "matches": matched})

@@ -10,7 +10,8 @@ from time import perf_counter
 
 from ortools.linear_solver import pywraplp
 
-from . import solver
+from . import feasible_warehouse, solver
+from . import warehouse_prior
 from .price_lattice import counts_for_value
 from .valuation_samples import SETTLEMENTS, sample_identity
 
@@ -37,11 +38,11 @@ def select_prior(replay, rows, cols, minimum=0, clues=(), additional_samples=Non
     """Use the 富豪场 sample only for that venue and exclude the replay itself."""
     board = replay.get("settings", {})
     mode = board.get("valuation_prior", "auto")
-    if mode not in {"auto", "catalog", "rich"}:
+    if mode not in {"auto", "catalog", "rich", "rich_item", "rich_split", "rich_layout"}:
         raise ValueError("未知估价先验")
     key = sample_identity(replay.get("videoMatch", ""))
     available = SETTLEMENTS if not additional_samples else {**SETTLEMENTS, **additional_samples}
-    rich = mode == "rich" or (mode == "auto" and key in available)
+    rich = mode in {"rich", "rich_item", "rich_split", "rich_layout"} or (mode == "auto" and key in available)
     if not rich or (rows, cols) != (10, 12):
         return (), {}, ()
     samples = [sample for identity, sample in available.items() if identity != key]
@@ -69,7 +70,7 @@ def sample_weight(area, count, minimum_area, totals):
     return .2 + .8 * occupancy_match * count_match
 
 
-def catalog_weights(items, observations):
+def catalog_weights(items, observations, *, item_calibrated=False):
     if not observations:
         return {item["id"]: 1. for item in items}
     groups = defaultdict(list)
@@ -82,24 +83,27 @@ def catalog_weights(items, observations):
         observed_grades[rarity] += Counter(prices).total()
     observed_total = observed_grades.total()
     weights = {}
+    # Held-out item identities favour stronger within-group smoothing.
+    # Keep this opt-in: better item calibration did not lower warehouse MAE.
+    price_count = 96 if item_calibrated else PRICE_PSEUDO_ITEMS
+    exponent = 0.0 if item_calibrated else PRICE_PRIOR_EXPONENT
     for key, group in groups.items():
         observations_by_price = Counter(observations.get(key, ()))
         price_counts = Counter(item["value"] for item in group)
         matched = sum(n for price, n in observations_by_price.items() if price in price_counts)
         rarity = key[0]
-        # Smooth across sizes within the venue's observed grade mix. Prefer
-        # less expensive unobserved variants, while retaining their full support.
+        # Smooth across sizes within the venue's observed grade mix.
         grade_prior = (observed_grades[rarity] + 1) / (observed_total + len(solver.RARITIES))
         group_prior = grade_prior * len(group) / grade_sizes[rarity]
         group_weight = observations_by_price.total() + CATALOG_PSEUDO_ITEMS * group_prior
         floor = max(1, median(item["value"] for item in group) / 4)
-        weights_by_price = [max(floor, item["value"])**-PRICE_PRIOR_EXPONENT for item in group]
-        prior_normalization = PRICE_PSEUDO_ITEMS / sum(weights_by_price)
+        weights_by_price = [max(floor, item["value"])**-exponent for item in group]
+        prior_normalization = price_count / sum(weights_by_price)
         for item, price_weight in zip(group, weights_by_price):
             value = item["value"]
             prior = price_weight * prior_normalization
             measured = observations_by_price[value] / price_counts[value]
-            weights[item["id"]] = group_weight * (prior + measured) / (PRICE_PSEUDO_ITEMS + matched)
+            weights[item["id"]] = group_weight * (prior + measured) / (price_count + matched)
     return weights
 
 
@@ -162,65 +166,46 @@ def price_groups(items, choices, clues, weights, marked_ids):
 
 def spatial_options(items, marks, clues, rows, cols, extent_cap=None):
     """Use existing fixed-orientation filters, including clue-only anchors."""
-    requirements = defaultdict(list)
-    for clue in clues:
-        if clue["kind"] in {"all", "extreme", "reveal"}:
-            for position in clue.get("targets", []):
-                requirements[tuple(map(int, position))].append(clue)
-    anchors = {**dict.fromkeys(requirements, {}), **marks}
-    owners, choices = solver.required_geometry(items, anchors, rows, cols)
-    shapes_by_pool = {}
-    for anchor, candidates in choices.items():
-        if requirements[anchor]:
-            candidates = [item for item in candidates if all(
-                solver.match(item, clue.get("where", {})) and
-                (not clue.get("sample_metric") or item[clue["sample_metric"]] == clue["value"])
-                for clue in requirements[anchor]
-            )]
-            shapes = {item["cells"]: item for item in candidates}
-        else:
-            pool = id(candidates)
-            if pool not in shapes_by_pool:
-                # Retain the list while identities are used as cache keys.
-                shapes_by_pool[pool] = candidates, {item["cells"]: item for item in candidates}
-            shapes = shapes_by_pool[pool][1]
-        legal = {shape for shape, item in shapes.items() if
-                 (extent_cap is None or index_in_prefix(anchor, cols) + max(dr*cols + dc for dr, dc in shape) <= extent_cap)
-                 and solver.fits_position(item, anchor, owners, rows, cols)}
-        choices[anchor] = candidates if len(legal) == len(shapes) else [
-            item for item in candidates if item["cells"] in legal]
+    owners, choices, _ = solver.inspection_geometry(items, marks, clues, rows, cols, extent_cap)
     return owners, choices
 
 
-def shape_support(items, owners, rows, cols, extent_cap=None):
-    """Collect cells that can belong to an as-yet unmarked object of each shape."""
-    shapes = {}
-    for item in items:
-        shapes.setdefault(item["cells"], item)
+def unmarked_support(items, restricted, owners, rows, cols, extent_cap=None):
+    """Cells reachable by each item from allowed unmarked origins."""
     available = {}
     occupied = sum(1 << (index_in_prefix(pos, cols) - 1) for pos in owners)
     board_limit = (1 << (extent_cap if extent_cap is not None else rows*cols)) - 1
-    for shape, item in shapes.items():
-        support = 0
-        if item["height"] > rows or item["width"] > cols:
-            available[shape] = support
+    cached = {}
+    for key,item in items.items():
+        shape = item["cells"]
+        origins = frozenset(restricted[key]) if key in restricted else None
+        group = shape, origins
+        if group in cached:
+            available[key] = cached[group]
             continue
+        support = 0
         bits = sum(1 << (dr*cols + dc) for dr, dc in shape)
         for r in range(rows - item["height"] + 1):
             for c in range(cols - item["width"] + 1):
+                if origins is not None and (r+1,c+1) not in origins:
+                    continue
                 footprint = bits << (r*cols + c)
                 if not footprint & (occupied | ~board_limit):
                     support |= footprint
-        available[shape] = support
+        available[key] = cached[group] = support
     return available
 
 
 def piecewise_cost(lp, variable, curves):
     """Give a convex cost a piecewise-linear epigraph."""
     cost = lp.NumVar(0, lp.infinity(), "")
+    coefficients = variable.GetCoeffs()
     for (left, low), (right, high) in zip(curves, curves[1:]):
         slope = (high - low) / (right - left)
-        lp.Add(cost >= low + slope * (variable - left))
+        row = lp.RowConstraint(low - slope * left, lp.infinity(), "")
+        for term, coefficient in coefficients.items():
+            row.SetCoefficient(term, -slope * coefficient)
+        row.SetCoefficient(cost, 1)
     return cost
 
 
@@ -273,7 +258,14 @@ class ReferenceModel:
         full_area_clues = [solver.nonnegative_int(clue["value"]) for clue in clues
                            if clue["kind"] == "cells" and not clue.get("where")]
         extent_cap = min(self.capacity, *full_area_clues) if self.prefix and full_area_clues else None
-        owners, self.choices = spatial_options(items, marks, clues, rows, cols, extent_cap)
+        owners, self.choices, restricted = solver.inspection_geometry(items, marks, clues, rows, cols, extent_cap)
+        # Fixed groups already have one category after geometry propagation.
+        # For ambiguous groups only the shared category is an integer decision.
+        links = solver.category_links(clues)
+        skill_rounds = sum(turn is not None for turn,_ in links)
+        self.ambiguous_groups = [(turn,group) for turn,group in links
+                                 if (len(group) > 1 or (turn is not None and skill_rounds > 1)) and
+                                 len({item["category"] for item in self.choices[group[0]]}) > 1]
         self.minimum = int(settings.get("min_items", 1))
         if not 0 <= self.minimum <= self.capacity:
             raise ValueError("最少件数须在棋盘容量以内")
@@ -292,11 +284,24 @@ class ReferenceModel:
         self.area_target = max(self.lower_area, min(self.capacity, center))
         self.area_spread = max(1.0, .11 * self.capacity, spread)
         self.scale = max(1, max(item["value"] for item in items.values()))
-        weights = catalog_weights(items.values(), prices)
+        weights = catalog_weights(items.values(), prices, item_calibrated=settings.get("valuation_prior")=="rich_item")
+        hidden_weights = weights
+        if areas and settings.get("valuation_prior") in {"rich_split","rich_layout"} and prior is None:
+            identity = sample_identity(replay.get("videoMatch", ""))
+            historical = [s for k,s in {**SETTLEMENTS, **(additional_samples or {})}.items() if k != identity]
+            located = warehouse_prior.anchor_price_weights(items, self.choices, historical, weights)
+            hidden_weights = warehouse_prior.remaining_weights(items, weights, self.choices, located, historical)
+            weights = located
+            if self.prefix:
+                self.area_target, self.area_spread = warehouse_prior.occupied_extent(
+                    areas, reliability, self.lower_area, len(self.choices), self.area_target,
+                    self.area_spread, self.capacity)
+        if settings.get("valuation_prior") == "rich_layout":
+            self.layout_weights = weights, hidden_weights
         marked_ids = {mark["item_id"] for mark in marks.values() if "item_id" in mark}
         self.groups, self.items, self.prices, self.price_buckets = price_groups(items, self.choices, clues, weights, marked_ids)
         self.catalog_size = len(items)
-        self.lp = lp = pywraplp.Solver.CreateSolver("GLOP")
+        self.lp = lp = pywraplp.Solver.CreateSolver("SCIP" if self.ambiguous_groups else "GLOP")
         self.split_price_rows = False
         self.costs = []
         self.starting_value = 0.
@@ -307,14 +312,33 @@ class ReferenceModel:
         self.price_pairs = []
         pinned = {tuple(map(int, pos)) for clue in clues if clue["kind"] == "extreme"
                   for pos in clue.get("targets", [])}
+        pinned.update(pos for _,group in self.ambiguous_groups for pos in group)
         anchor_pools = self.anchor_pools(weights, pinned)
         work = len(self.items) + sum(len(group) for _, group in anchor_pools)
         if work > MAX_CHOICES:
             raise ReferenceSizeLimit
         reserved_area = self.add_anchors(anchor_pools, cols, owners)
-        support = shape_support(items.values(), owners, rows, cols, extent_cap)
-        self.add_unmarked(items.values(), weights, support, reserved_area)
-        self.quantities = {key: lp.Sum(variables) for key, variables in self.entries.items()}
+        switches = defaultdict(list)
+        for turn,group in self.ambiguous_groups:
+            categories = sorted({item["category"] for item in self.choices[group[0]]})
+            gates = {category: lp.BoolVar("") for category in categories}
+            if turn is not None:
+                for name,gate in gates.items():
+                    switches[name].append(gate)
+            lp.Add(lp.Sum(gates.values()) == 1)
+            for pos in group:
+                amounts = defaultdict(list)
+                for key, variable in self.at[pos].items():
+                    amounts[self.items[key]["category"]].append(variable)
+                for category, gate in gates.items():
+                    lp.Add(lp.Sum(amounts[category]) == gate)
+        for gates in switches.values():
+            if len(gates) > 1:
+                lp.Add(lp.Sum(gates) <= 1)
+        support = unmarked_support(items, restricted, owners, rows, cols, extent_cap)
+        self.add_unmarked(items, hidden_weights, support, reserved_area)
+        self.quantities = {key: variables[0] if len(variables) == 1 else lp.Sum(variables)
+                           for key, variables in self.entries.items()}
         self.area = lp.Sum(self.items[key]["area"] * q for key, q in self.quantities.items())
         lp.Add(self.area >= self.lower_area)
         visible_support = set()
@@ -418,25 +442,28 @@ class ReferenceModel:
         return grouped
 
     def add_unmarked(self, items, weights, support, reserved_area):
-        grouped = self.group_weights((item for item in items if support[item["cells"]]), weights)
+        grouped = self.group_weights((item for key,item in items.items() if support[key]), weights)
+        regions = defaultdict(int)
+        for key, mask in support.items():
+            regions[self.groups[key]] |= mask
         weighted_area = sum(weight * self.items[key]["area"] for key, weight in grouped.items())
         # Keep every statically possible item available even if the revealed
         # anchors already reach the prior's typical occupied area.
         remaining = max(1.0, self.area_target - reserved_area)
-        by_shape = defaultdict(list)
+        by_region = defaultdict(list)
         for key, weight in grouped.items():
-            shape = self.items[key]["cells"]
-            maximum = support[shape].bit_count() // len(shape)
+            area = self.items[key]["area"]
+            region = regions[key]
+            maximum = region.bit_count() // area
             quantity = self.lp.NumVar(0, maximum, "")
             self.entries[key].append(quantity)
-            by_shape[shape].append(quantity)
+            by_region[region].append(area * quantity)
             expected = remaining * weight / weighted_area
             self.costs.append(count_cost(self.lp, quantity, expected, maximum))
             self.starting_value += self.prices[key][0] * expected
-        amounts = {shape: self.lp.Sum(variables) for shape, variables in by_shape.items()}
-        for region in set(support[shape] for shape in by_shape):
-            contained = [shape for shape in by_shape if not support[shape] & ~region]
-            self.lp.Add(self.lp.Sum(len(shape) * amounts[shape] for shape in contained) <= region.bit_count())
+        areas = {mask: self.lp.Sum(variables) for mask,variables in by_region.items()}
+        for region in areas:
+            self.lp.Add(self.lp.Sum(area for mask,area in areas.items() if not mask & ~region) <= region.bit_count())
 
     def add_clue(self, clue):
         kind = clue["kind"]
@@ -458,6 +485,12 @@ class ReferenceModel:
                 if not where:
                     self.exact_totals.add(total)
                 pairs = [(n, total) for n in counts_for_value(total, max_count, prices)]
+            elif clue.get("metric") == "per_cell":
+                used_cells = self.lp.Sum(item["area"] * q for item, q in entries)
+                pairs = solver.cell_average_pairs(clue["value"], self.capacity, (item for item, _ in entries))
+                self.price_pairs.append({"id":clue.get("id"), "pairs":pairs})
+                self.constrain_prices(entries, prices, used_cells, pairs, per_cell=True)
+                return
             else:
                 pairs = solver.average_pairs(clue["value"], max_count, prices)
                 self.price_pairs.append({"id": clue.get("id"), "pairs": pairs})
@@ -467,13 +500,13 @@ class ReferenceModel:
         elif kind != "reveal":
             raise ValueError(f"未知线索类型 {kind}")
 
-    def constrain_prices(self, entries, prices, count, pairs):
+    def constrain_prices(self, entries, prices, count, pairs, *, per_cell=False):
         if not pairs:
             self.lp.Add(False)
             return
         # Subtract a common per-object price and divide by the price-step
         # lattice. The fit avoids a row mixing single coins and billions.
-        base = min(prices, default=0)
+        base = 0 if per_cell else min(prices, default=0)
         step = gcd(*(price-base for price in prices)) or 1
         terms = [((item["value"]-base)//step, q) for item, q in entries]
         scale = max(1, max((price for price, _ in terms), default=0))
@@ -505,7 +538,7 @@ class ReferenceModel:
         metric, measured = clue["metric"], clue.get("sample_metric")
         targets = [tuple(map(int, pos)) for pos in clue.get("targets", [])]
         self.lp.Add(self.lp.Sum(q for _, q in entries) >= 1)
-        if not measured and not targets:
+        if not measured and not targets and "maximum" not in clue:
             return
         by_score = defaultdict(list)
         matching = defaultdict(list)
@@ -515,6 +548,8 @@ class ReferenceModel:
             if not measured or item[measured] == clue["value"]:
                 matching[points].append(quantity)
         levels = set(matching)
+        if "maximum" in clue:
+            levels.intersection_update({solver.extreme_level(metric, clue["maximum"])})
         for anchor in targets:
             levels.intersection_update(score(item, metric) for item in self.choices[anchor])
         if not levels:
@@ -528,7 +563,7 @@ class ReferenceModel:
                 at_score[score(self.items[identifier], metric)].append(variable)
             for level in levels | set(at_score):
                 self.lp.Add(self.lp.Sum(at_score[level]) == peak.get(level, 0))
-        if measured and not targets:
+        if (measured or "maximum" in clue) and not targets:
             for level, weight in peak.items():
                 self.lp.Add(self.lp.Sum(matching[level]) >= weight)
         suffix = 0
@@ -539,12 +574,18 @@ class ReferenceModel:
                 suffix = new_suffix
             self.lp.Add(self.lp.Sum(item["area"] * q for item, q in group) <= self.capacity * suffix)
 
-    def run(self, deadline):
+    def run(self, deadline, *, scenarios=True):
         # Presolve could eliminate the carry and recombine the original row.
         parameters = "use_dual_simplex: true preprocessor_zero_tolerance: 1e-13"
         if self.split_price_rows:
             parameters += " use_preprocessing: false"
-        self.lp.SetSolverSpecificParametersAsString(parameters)
+        if self.ambiguous_groups:
+            # There are only a few category switches. Branching on them is
+            # cheaper than cut rounds over hundreds of continuous price rows.
+            self.lp.SetSolverSpecificParametersAsString(
+                "presolving/maxrounds = 0\nseparating/maxrounds = 0\nseparating/maxroundsroot = 0")
+        else:
+            self.lp.SetSolverSpecificParametersAsString(parameters)
         cost = self.lp.Sum(self.costs)
         total = self.price_total(0)
         starting = self.starting_value / self.scale
@@ -561,7 +602,7 @@ class ReferenceModel:
         self.lp.SetTimeLimit(max(1, round(remaining * 1000)))
         status = self.lp.Solve()
         exact_total = next(iter(self.exact_totals)) if len(self.exact_totals) == 1 else None
-        if self.split_price_rows and status != self.lp.OPTIMAL:
+        if self.split_price_rows and not self.ambiguous_groups and status != self.lp.OPTIMAL:
             remaining = deadline - perf_counter()
             if remaining > 0:
                 self.lp.SetSolverSpecificParametersAsString(parameters.replace("use_dual_simplex: true",
@@ -572,7 +613,8 @@ class ReferenceModel:
                 if status != self.lp.INFEASIBLE and exact_total is not None:
                     return {"status": "CLUE_TOTAL", "value": exact_total}
                 return {"status": "NUMERIC_LIMIT"}
-        if status != self.lp.OPTIMAL:
+        feasible_fit = bool(self.ambiguous_groups and status == self.lp.FEASIBLE)
+        if status != self.lp.OPTIMAL and not feasible_fit:
             return {"status": "INFEASIBLE" if status == self.lp.INFEASIBLE else "UNKNOWN"}
         fit_cost = cost.solution_value()
         by_grade = defaultdict(lambda: [0., 0., 0.])
@@ -593,8 +635,12 @@ class ReferenceModel:
                   "cells": round(self.area.solution_value(), 1), "fit_cost": round(fit_cost, 3),
                   "known_value": round(known_value), "hidden_value": round(catalog_price-known_value),
                   "by_rarity": groups}
+        if feasible_fit:
+            result["fit_optimal"] = False
         if exact_total is not None:
             return {**result, "low": exact_total, "high": exact_total}
+        if not scenarios:
+            return result
         self.lp.Add(cost <= fit_cost + SCENARIO_COST)
         ends = []
         for price_index, objective in enumerate((self.lp.Minimize, self.lp.Maximize), 1):
@@ -625,8 +671,17 @@ def estimate(replay, index, seconds=.85, *, prior=None, additional_samples=None)
                 "catalog_size": len(replay["catalog"]), "build_seconds": round(perf_counter()-start, 4),
                 "search_seconds": 0}
     build = perf_counter() - start
-    result = model.run(start + seconds)
-    return {**result, "method": "inventory_reference_v1", "prior_rounds": model.prior_rounds,
+    layout_mode = replay.get("settings", {}).get("valuation_prior") == "rich_layout"
+    result = model.run(start + seconds, scenarios=False) if layout_mode else model.run(start + seconds)
+    if layout_mode and "known_value" in result:
+        box = solver.Warehouse(replay, index, factorized=True, exact_items=True)
+        guide = result
+        result = feasible_warehouse.find_layout(box, max(.001, start+seconds-perf_counter()),
+                                                reference=guide, weights=model.layout_weights)
+        if "layout" in result:
+            if model.exact_totals:
+                result.update(low=result["value"], high=result["value"])
+    return {**result, "method": "feasible_warehouse" if layout_mode else "inventory_reference_v1", "prior_rounds": model.prior_rounds,
             "area_target": round(model.area_target, 1), "area_minimum": model.lower_area,
             "area_capacity": model.upper_area,
             "starting_value": round(model.starting_value),
@@ -635,7 +690,7 @@ def estimate(replay, index, seconds=.85, *, prior=None, additional_samples=None)
             "search_seconds": round(perf_counter() - start - build, 4), "mean_tables": model.price_pairs}
 
 
-def cached_estimate(replay, index, additional_samples=None):
+def cached_estimate(replay, index, additional_samples=None, seconds=.85):
     marks, clues = solver.load_state(replay.get("frames", []), index)
     fields = {"id", "category", "rarity", "value", "width", "height", "cells"}
     catalog = [dict(item) for item in replay["catalog"]]
@@ -653,8 +708,8 @@ def cached_estimate(replay, index, additional_samples=None):
         if key in _REFERENCE_CACHE:
             _REFERENCE_CACHE.move_to_end(key)
             return {**_REFERENCE_CACHE[key], "cached": True}
-    result = estimate(snapshot, 0, additional_samples=additional_samples)
-    if "high" in result or result["status"] == "INFEASIBLE":
+    result = estimate(snapshot, 0, seconds, additional_samples=additional_samples)
+    if "high" in result or result.get("layout") or result["status"] == "INFEASIBLE":
         with _CACHE_LOCK:
             _REFERENCE_CACHE[key] = dict(result)
             _REFERENCE_CACHE.move_to_end(key)
@@ -665,15 +720,17 @@ def cached_estimate(replay, index, additional_samples=None):
 
 def solve_frame(replay, index, seconds, *, proof, use_cache=False, additional_samples=None):
     start = perf_counter()
-    reference = (cached_estimate(replay, index, additional_samples) if use_cache
-                 else estimate(replay, index, additional_samples=additional_samples))
+    layout_mode = replay.get("settings",{}).get("valuation_prior") == "rich_layout"
+    reference_seconds = max(2., seconds) if layout_mode else .85
+    reference = (cached_estimate(replay, index, additional_samples, reference_seconds) if use_cache
+                 else estimate(replay, index, reference_seconds, additional_samples=additional_samples))
     price_pairs = reference.pop("mean_tables")
     if proof:
         result = solver.solve_frame(replay, index, seconds)
         low, high = result["lower"], result["upper"]
         if "INFEASIBLE" in {low["status"], high["status"]}:
             reference = {**reference, "status": "INFEASIBLE"}
-            for key in ("value", "low", "high", "known_value", "hidden_value", "by_rarity", "items", "cells"):
+            for key in ("value", "low", "high", "known_value", "hidden_value", "by_rarity", "items", "cells","layout"):
                 reference.pop(key, None)
     else:
         result = {key: {"status": "NOT_REQUESTED", "outer": None, "value": None, "layout": []}

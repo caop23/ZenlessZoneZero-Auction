@@ -90,6 +90,9 @@ class ReplayLibrary:
         replay = payload["replay"]
         meta = {"id": key, "title": str(replay.get("title") or source["name"])[:512],
                 "source": source, "confirmed": len(replay["frames"]), "candidates": len(drafts)}
+        settlement = replay.get("settlement")
+        if isinstance(settlement, dict) and type(settlement.get("value")) is int:
+            meta["settlement_value"] = settlement["value"]
         try:
             sample = verified_sample(replay)
         except (ValueError, TypeError, KeyError) as error:

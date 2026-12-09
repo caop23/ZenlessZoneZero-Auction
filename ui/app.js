@@ -1,6 +1,8 @@
 "use strict";
 
 const $ = id => document.getElementById(id);
+const liveOnly = new URLSearchParams(location.search).get("view")==="live";
+document.body.classList.toggle("feed-view",liveOnly);
 const categories = ["战术装备", "工业物资", "珠宝饰品", "音像文件", "收藏纪念", "日用服饰"];
 const categoryIcons = {"战术装备":"tactical","工业物资":"industrial","珠宝饰品":"jewelry",
   "音像文件":"media","收藏纪念":"memorabilia","日用服饰":"apparel"};
@@ -15,7 +17,11 @@ let replay = defaults(), profile, factoryProfile, templates = {}, selected = -1,
 let review, scans = [], catalogDraft = [], results = new Map(), epoch = 0, noticeTimer, videoUrl, solving=false;
 let captureMode = "empty", frameImage = "", activePage = "replay", cellResult;
 let cellRequest, cellLimit = 20, catalogLimit = 48, catalogMode = "browse";
+let jointMode=false, jointCells=[], jointResult, jointTimer, cellSeconds=2, jointSeconds=2, jointLimit=40, jointVisible=20;
 const cellCache = new Map();
+const cellArtCache=new Map();
+let cellArt;
+let rosterDraft, liveRosterContext;
 let factoryClueTerms;
 let autoFrameRun, autoFrames = [], autoReport, autoMatch=1;
 let videoKey, videoSource, draftPreview, activeArchive, archiveDirty=false, archiveWrite;
@@ -46,6 +52,8 @@ function notify(message, error = false) {
 }
 
 async function api(path, data, signal) {
+  if (liveOnly && data!==undefined && !["inspect","combinations","art-match","live-ability","hidden-grade"].includes(path))
+    throw Error("请返回工作台编辑或保存对局。");
   const req = data === undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)};
   const res = await fetch("/api/" + path,{...req,signal});
   const json = await res.json();
@@ -93,12 +101,22 @@ async function dataUrl(blob) {
 }
 
 function showPage(name) {
+  if (liveOnly && name!=="replay") return;
   activePage = name;
-  for (const page of ["replay","catalog","setup","templates","library"]) $(page+"-page").hidden = name !== page;
+  for (const page of ["replay","catalog","setup","templates","library","live"]) $(page+"-page").hidden = name !== page;
+  document.body.classList.toggle("live-host",name==="live");
+  if (name==="live") {
+    const view=$("live-view");
+    if (view.hasAttribute("src")) view.contentWindow?.postMessage("auction-live-visible",location.origin);
+    else view.src="/?view=live";
+  }
   document.querySelectorAll(".nav").forEach(button => button.classList.toggle("active",button.dataset.page === name));
   if (name === "catalog") renderCatalog();
   if (name === "setup") renderSetup();
-  if (name === "replay") renderReplay();
+  if (name === "replay") {
+    renderReplay();
+    if (jointMode && !jointResult || !jointMode && selectedCell && !cellResult) refreshInspection();
+  }
   if (name === "templates") renderClueTemplates();
   if (name === "library") renderLibrary();
 }
@@ -142,9 +160,34 @@ function invalidate(from = 0) {
   sessionClean=false;
   epoch++;
   results = new Map([...results].filter(([i])=>i<from && from>0));
+  resetInspection();
+}
+
+function resetInspection() {
   cellRequest?.abort();
+  clearTimeout(jointTimer);
+  jointResult=undefined;
   cellCache.clear();
+  cancelCellArt();
+  cellArtCache.clear();
   cellResult = undefined;
+}
+
+function refreshInspection() {
+  if (jointMode) scheduleJoint();
+  else if (selectedCell) queryCell();
+  else renderCell();
+}
+
+let timelineCache;
+function timelineIndices() {
+  const frames=replay.frames;
+  if (timelineCache?.frames!==frames || timelineCache.length!==frames.length || timelineCache.epoch!==epoch) {
+    const liveArchive=liveOnly || Boolean(replay.boardEvidenceVersion) || /^实时(?:采集|对局)/.test(replay.title || "") ||
+      frames.some(frame=>typeof frame.analysisChanged==="boolean" || frame.yeSkill?.active);
+    timelineCache={frames,length:frames.length,epoch,indices:FramePicker.analysisIndices(frames,liveArchive)};
+  }
+  return timelineCache.indices;
 }
 
 function takeReplay(value, keepVideo = false, navigate = true) {
@@ -156,8 +199,10 @@ function takeReplay(value, keepVideo = false, navigate = true) {
   replay.frames = value.frames.map(frame=>({...frame,marks:frame.marks||[],clues:frame.clues||[]}));
   catalogDraft = structuredClone(replay.catalog);
   catalogLimit = 48;
-  selected = replay.frames.length ? 0 : -1;
+  selected = timelineIndices()[0] ?? (replay.frames.length ? 0 : -1);
   selectedCell = undefined;
+  jointCells=[];
+  jointMode=false;
   review = undefined;
   if (!keepVideo) {
     clearAutoFrames();
@@ -181,6 +226,10 @@ function chooseFrame(index) {
   draftPreview=undefined;
   selected = index;
   cellRequest?.abort();
+  clearTimeout(jointTimer);
+  jointResult=undefined;
+  jointSeconds=cellSeconds=2;
+  jointLimit=40;
   cellResult = undefined;
   const frame = replay.frames[index];
   if (frame?.image) setScreen("image",frame.image);
@@ -189,18 +238,68 @@ function chooseFrame(index) {
     if (Number.isFinite($("video").duration) && frame) mediaSeek(frame.time);
   } else setScreen("empty");
   renderReplay();
-  if (selectedCell) queryCell();
+  refreshInspection();
 }
 
 function compositeMarks() {
-  const seen = new Map();
-  for (const frame of replay.frames.slice(0,selected + 1)) {
-    for (const mark of frame.marks || []) {
-      const key = mark.row + "," + mark.col;
-      seen.set(key,{...seen.get(key),...Object.fromEntries(Object.entries(mark).filter(([,v]) => v !== "" && v != null))});
-    }
+  return combineReviewMarks(replay.frames.slice(0,selected + 1));
+}
+
+function yeSkillAtFrame() {
+  for (let index=selected; index>=0; index--) {
+    if (replay.frames[index].yeSkill) return replay.frames[index].yeSkill;
   }
-  return [...seen.values()];
+  if (selected>=0 && selected===replay.frames.length-1) return replay.yeSkill;
+}
+
+function displayYeSkill(skill,chooseRole=false,finished=false) {
+  $("ye-panel").hidden=!skill?.active && !chooseRole;
+  $("ye-title").textContent=skill?.active ? "叶瞬光 · 品类揭示" : "本局角色待识别";
+  $("ye-confirm-role").hidden=!chooseRole || Boolean(skill?.active);
+  const sourceLabels={manual:"手动补录",announcement:"技能提示",record:"能力记录",
+    board_activation:"技能横幅与棋盘图标",board_delta:"技能前后棋盘变化",opening_board:"首轮购买前棋盘推断"};
+  $("ye-rounds").innerHTML=(skill?.active ? skill.rounds || [] : []).map(row=>{
+    const n=row.skillRound, category=row.category;
+    const anchors=row.evidence?.anchors || [];
+    const possible=row.evidence?.categories || [];
+    const catalogCategories=row.evidence?.catalogCategories;
+    const hasPositions=anchors.length>0;
+    const isPast=n<skill.currentRound || (finished && n===skill.currentRound);
+    const skipped=Number.isInteger(skill.endedAfterRound) && skill.endedAfterRound>0 && n>skill.endedAfterRound;
+    const title=category || (hasPositions ? "已识别位置，品类待定" : skipped ? "本局未触发" : isPast ? "漏读品类" : finished ? "未取得该回合记录" :
+      !skill.currentRound ? "等待回合画面" : n===skill.currentRound ? "等待本轮棋盘变化" : "尚未到本回合");
+    const notes=[];
+    if (sourceLabels[row.source]) notes.push(sourceLabels[row.source]);
+    if (hasPositions) notes.push("变化位置 "+anchors.map(cellText).join("、"));
+    if (hasPositions && !category) {
+      const otherTurns=(skill.rounds || []).filter(other=>other.skillRound!==n &&
+        other.skillRound<=skill.currentRound && other.status==="confirmed" && categories.includes(other.category));
+      if (otherTurns.length) notes.push("品类不重复，排除"+otherTurns.map(other=>
+        "第"+other.skillRound+"回合的"+other.category).join("、"));
+    }
+    if (!category && possible.length) notes.push("可能品类 "+possible.join("、"));
+    if (!category && Array.isArray(catalogCategories) && catalogCategories.length<possible.length &&
+        catalogCategories.every(name=>possible.includes(name))) {
+      notes.push(catalogCategories.length ? "按当前图鉴可匹配 "+catalogCategories.join("、") : "当前图鉴没有匹配品类");
+    }
+    if (category) {
+      const excludedStarts=new Set();
+      for (const frame of replay.frames.slice(0,selected+1)) for (const clue of frame.clues || []) {
+        if (clue.enabled!==false && clue.source?.character==="叶瞬光" && clue.source.skillRound===n &&
+            clue.where?.categories?.includes(category)) {
+          for (const pos of clue.excluded_anchors || []) excludedStarts.add(String(pos));
+        }
+      }
+      if (row.board_status==="complete" && Number.isInteger(row.possible_count))
+        notes.push("可能起点 "+row.possible_count+" 处");
+      else if (excludedStarts.size) notes.push("已排除 "+excludedStarts.size+" 个藏品起点");
+      else if (row.board_status==="partial") notes.push("已按可见轮廓筛选");
+      else notes.push("品类已确认，全部起点待核对");
+    }
+    return '<li data-status="'+(category ? 'confirmed' : isPast && !hasPositions ? 'missing' : 'waiting')+'">'+
+      '<span>第 '+esc(n)+' 回合</span><strong>'+esc(title)+'</strong>'+
+      (notes.length ? '<small>'+esc(notes.join(" · "))+'</small>' : '')+'</li>';
+  }).join("");
 }
 
 function referenceValue(result) {
@@ -231,11 +330,82 @@ function estimateLabel(estimate, reference) {
   return "等待计算";
 }
 
+let evidenceRound=null, evidenceReplay, evidencePreview, evidenceRequest=0;
+const captureRoles={before:"触发前",trigger:"触发时",after:"触发后"};
+function setEvidenceRound(round) {
+  if (evidenceRound===round) return;
+  evidenceRound=round;
+  resetEvidenceView();
+  $("event-evidence").hidden=!round && !replay.eventEvidence?.events?.length;
+  $("evidence-reload").hidden=!round;
+}
+function resetEvidenceView() {
+  evidenceRequest++;
+  evidencePreview=null;
+  $("event-evidence").open=false;
+  $("evidence-event").replaceChildren();
+  $("evidence-samples").replaceChildren();
+  if ($("evidence-picture").open) $("evidence-picture").close();
+  $("evidence-picture").querySelector("img").removeAttribute("src");
+}
+function evidenceLabel(event) {
+  const turn=Number.isInteger(event.round) ? "第"+event.round+"回合" : "回合待核对";
+  const name={ye_skill:"叶瞬光",public:"公共公示",auction:"线索获拍"}[event.kind] || (event.slot ? "买第"+event.slot+"张卡" : "买卡");
+  return timeText(event.time)+" · "+turn+" · "+name+(event.confirmed===false ? "（待核实）" : "");
+}
+function showEventSamples() {
+  const slot=$("evidence-event"), samples=$("evidence-samples");
+  const ev=evidencePreview?.events?.find(e=>e.id===slot.value);
+  samples.replaceChildren();
+  if (!ev) { $("evidence-status").textContent="本局暂无已保存的事件画面。"; return; }
+  const frames=(ev.samples || []).filter(s=>imageData(evidencePreview.images?.[s.imageId]));
+  const missing=(ev.missing || []).map(key=>captureRoles[key] || key);
+  $("evidence-status").textContent=frames.length+" 张留存画面"+(missing.length ? "，缺少"+missing.join("、")+"可核对的棋盘" : "")+"。"+[ev.beforeReason,ev.note].filter(Boolean).join(" ");
+  for (const sample of frames) {
+    const label=[(captureRoles[sample.role] || "采集画面")+" "+timeText(sample.time),
+      sample.boardVisible===false && "棋盘未完整显示",sample.baselineUsable===false && "不能作为发动前底图",
+      sample.overlaps?.length && "跨过另一条线索"].filter(Boolean).join(" · ");
+    const button=document.createElement("button"), img=document.createElement("img"), title=document.createElement("span");
+    button.type="button"; img.loading="lazy"; img.alt=label; img.src=evidencePreview.images[sample.imageId]; title.textContent=label;
+    button.append(img,title); samples.append(button);
+    button.onclick=()=>{
+      const dialog=$("evidence-picture");
+      dialog.querySelector("span").textContent=evidenceLabel(ev)+" · "+label;
+      dialog.querySelector("img").src=img.src;
+      dialog.showModal();
+    };
+  }
+}
+async function loadEventEvidence() {
+  if (!$("event-evidence").open) return;
+  const request=++evidenceRequest;
+  $("evidence-status").textContent="正在读取留存画面…";
+  try {
+    const data=liveOnly && evidenceRound ? (await api("live-event-evidence?round="+encodeURIComponent(evidenceRound))).eventEvidence : replay.eventEvidence;
+    if (request!==evidenceRequest) return;
+    evidencePreview=data;
+    const select=$("evidence-event"), previous=select.value;
+    const events=(data?.events || []).slice().sort((a,b)=>b.time-a.time);
+    select.replaceChildren(...events.map(e=>new Option(evidenceLabel(e),e.id)));
+    select.disabled=!events.length;
+    if (events.some(e=>e.id===previous)) select.value=previous;
+    showEventSamples();
+  } catch (error) {
+    if (request===evidenceRequest) $("evidence-status").textContent=error.message;
+  }
+}
+$("event-evidence").ontoggle=()=>{if ($("event-evidence").open) loadEventEvidence();};
+$("evidence-event").onchange=showEventSamples;
+$("evidence-reload").onclick=loadEventEvidence;
 function renderReplay() {
+  if (evidenceReplay!==replay) { evidenceReplay=replay; resetEvidenceView(); }
+  $("event-evidence").hidden=!(replay.eventEvidence?.events?.length || liveOnly && evidenceRound);
+  $("evidence-reload").hidden=!(liveOnly && evidenceRound);
+  if (!liveOnly) displayYeSkill(yeSkillAtFrame(),false,replay.frames[selected]?.phase==="settlement");
   $("round-title").textContent = replay.title || "新对局";
   const settlement = replay.settlement;
   $("round-subtitle").textContent = replay.demo ? "合成示例 · 三个线索阶段和一个结算阶段" :
-    replay.frames.length ? replay.frames.length+" 个已确认定帧" +
+    replay.frames.length ? timelineIndices().length+" 条时间轴记录" +
       (Number.isFinite(settlement?.value) ? " · 结算真值 "+num(settlement.value) : "") :
       "导入录屏并选择关键帧，校对棋盘标记和线索。";
   const result = working();
@@ -253,6 +423,8 @@ function renderReplay() {
   $("catalog-status").textContent = !replay.catalog.length ? "尚无图鉴" : replay.complete ?
     (replay.demo ? "合成图鉴 · 完整" : "用户已确认完整") : "局部图鉴 · 结果仅适用于已录入候选";
   const frame = draftPreview || replay.frames[selected];
+  const suggestedCount = captureMode==="image" && frame?.image===frameImage ? frame.boardSuggestions?.length : 0;
+  $("read-board-items").textContent=suggestedCount ? "核对 "+num(suggestedCount)+" 件物品轮廓" : "读取物品轮廓";
   const caption=frame && captureMode!=="video" ? frameCaption(frame) : null;
   $("source-title").innerHTML=caption ?
     tag(timeText(frame.time)) + frameTypeTag(caption.type) + (draftPreview ? tag("候选定帧","proof-wait") : "") : "原始画面";
@@ -264,12 +436,77 @@ function renderReplay() {
     sourceNote.innerHTML=tag("能力结果 "+timeText(frame.evidenceTime ?? frame.time))+
       abilityRows.map(row=>`<span class="ability-outcome">${inlineClue(row)}</span>`).join("");
   } else {
-    sourceNote.textContent = frame && captureMode !== "video" ?
+    sourceNote.textContent = suggestedCount ? "识别出的轮廓待核对。确认定帧后，物品尺寸和品质会参与候选筛选。" : frame && captureMode !== "video" ?
       (frame.timing_ms ? "识别耗时 "+num(frame.timing_ms.total)+" ms" : "定帧可从线索时间轴重新校对。") :
       "视频在本机浏览器解码。";
   }
   $("screen-empty").querySelector("strong").textContent = replay.demo ? "合成演示盘面" : "选择一段录屏或截图";
   $("screen-empty").querySelector("span").textContent = replay.demo ? "计算结果与已揭示轮廓会随选中的定帧切换。" : "也可载入演示，查看线索如何逐步收紧区间。";
+  if (liveOnly) {
+    const clues=frame?.clues || [];
+    const used=clues.filter(c=>c.enabled!==false && c.kind!=="note").length;
+    if (frame) {
+      const marks=frame.marks?.length || 0;
+      const notes=[`本帧采用 ${used} 条线索，更新 ${marks} 处棋盘标记。当前棋盘累计标出 ${compositeMarks().length} 件物品。`];
+      if (clues.length>used) notes.push(`${clues.length-used} 条线索留待核对。`);
+      if (suggestedCount) notes.push(`${suggestedCount} 处轮廓待核对。`);
+      sourceNote.textContent=notes.join(" ");
+    } else {
+      sourceNote.textContent="采到棋盘或线索后会显示对应游戏画面。";
+    }
+    $("screen-empty").querySelector("strong").textContent="等待采集画面";
+    $("screen-empty").querySelector("span").textContent="";
+  }
+  const evidence=frame?.stageEvidence || frame?.purchaseEvidence;
+  if (captureMode==="image" && frame?.image===frameImage) {
+    for (const clue of frame?.clues || []) {
+      const proof=clue.source?.textEvidence;
+      if (!proof?.readings?.length) continue;
+      const details=document.createElement("details"), summary=document.createElement("summary");
+      summary.textContent=(clue.source.card ? "第 "+clue.source.card+" 张卡 · " : "")+
+        (clue.live_status || "正文读数");
+      details.append(summary);
+      proof.readings.forEach((reading,i)=>{
+        const line=document.createElement("div"), at=proof.times?.[i];
+        line.textContent=(Number.isFinite(at) ? timeText(at) : "读数 "+(i+1))+"　"+reading;
+        details.append(line);
+      });
+      sourceNote.append(details);
+    }
+  }
+  if (evidence && captureMode==="image" && frame.image===frameImage) {
+    const receipt=imageData(evidence.receipt);
+    const action={public:"公示",auction:"获拍"}[evidence.phase] || "购卡";
+    const change=evidence.boardChange;
+    if (change) {
+      const line=document.createElement("div");
+      const positions=(change.targets || []).map(cellText).join("、");
+      line.textContent=change.status==="bound" ? `第 ${evidence.slot} 张${action}线索已关联 ${positions}` :
+        `第 ${evidence.slot} 张${action}线索的位置待核对。${change.reason || ""}`;
+      sourceNote.append(line);
+    }
+    if (receipt) {
+      const details=document.createElement("details"), label=document.createElement("summary"), img=new Image();
+      label.textContent=`${action}回看 · 第 ${evidence.slot} 张 · 标记 ${timeText(evidence.time)} · 正文 ${timeText(evidence.textTime)}`;
+      img.src=receipt;
+      img.alt=action+"时的卡片";
+      img.style.maxWidth="100%";
+      details.append(label,img);
+      for (const snapshot of evidence.boardFrames || []) {
+        const src=imageData(snapshot.image);
+        if (!src) continue;
+        const fig=document.createElement("figure"),caption=document.createElement("figcaption"),pic=new Image();
+        caption.textContent=action+(snapshot.side==="before" ? "前 " : "后 ")+timeText(snapshot.time);
+        pic.loading="lazy";
+        pic.alt=caption.textContent+"的棋盘";
+        pic.style.maxWidth="100%";
+        pic.src=src;
+        fig.append(caption,pic);
+        details.append(fig);
+      }
+      sourceNote.append(details);
+    }
+  }
   renderTimeline();
   renderBoard();
   renderCell();
@@ -292,7 +529,9 @@ function endpointLabel(endpoint) {
 }
 
 function renderTimeline() {
-  $("timeline").innerHTML = replay.frames.map((frame,i) => {
+  const indices=timelineIndices();
+  $("timeline").innerHTML = indices.map(i => {
+    const frame=replay.frames[i];
     const result = results.get(i);
     const ref = referenceValue(result);
     const showProof = $("chart-mode").value === "proof";
@@ -309,13 +548,27 @@ function renderTimeline() {
       <span class="result tag">${esc(summary)}</span>
       <span class="timeline-copy">${lines.map(line=>inlineClue(line)).join("；")}</span>
     </button><button data-edit="${i}" aria-label="校对第 ${i+1} 帧">编辑</button></li>`;
-  }).join("") || '<li class="empty">确认第一个定帧后，线索会出现在这里。</li>';
+  }).join("") || '<li class="empty">'+(liveOnly ? "等待游戏中出现线索。" : "确认第一个定帧后，线索会出现在这里。")+'</li>';
   $("timeline").querySelectorAll("[data-index]").forEach(button => button.addEventListener("click",() => chooseFrame(+button.dataset.index)));
   $("timeline").querySelectorAll("[data-edit]").forEach(button => button.addEventListener("click",() => {
     const i = +button.dataset.edit;
     chooseFrame(i);
     openEditor(structuredClone(replay.frames[i]),i);
   }));
+  const evidence=$("observation-history");
+  evidence.hidden=liveOnly || replay.frames.length===indices.length;
+  if (!evidence.hidden) {
+    const visible=new Set(indices);
+    evidence.querySelector("summary").textContent="复核画面（"+(replay.frames.length-indices.length)+"）";
+    const list=evidence.querySelector(".actions");
+    list.replaceChildren(...replay.frames.flatMap((frame,i)=>{
+      if (visible.has(i)) return [];
+      const button=document.createElement("button");
+      button.textContent=timeText(frame.time)+" "+(frame.label || phaseNames[frame.phase] || "观察");
+      button.onclick=()=>openEditor(structuredClone(frame),i);
+      return [button];
+    }));
+  }
   drawChart();
 }
 
@@ -330,11 +583,13 @@ function drawChart() {
   $("legend-proof").hidden = !showProof;
   $("legend-reference").hidden = showProof;
   canvas.setAttribute("aria-label",showProof ? "各定帧硬上下界" : "各定帧参考估价及情景范围");
-  const rows = [...results.entries()].sort(([a],[b]) => a-b)
-    .map(([index,result]) => {
-      if (!showProof) return [index,referenceValue(result)];
+  const visible=timelineIndices();
+  const rows = visible.map((index,slot) => {
+      const result=results.get(index);
+      if (!result) return [slot,null];
+      if (!showProof) return [slot,referenceValue(result)];
       const low = result.lower?.outer, high = result.upper?.outer;
-      return [index,Number.isFinite(low) && Number.isFinite(high) && low <= high ? {low,high} : null];
+      return [slot,Number.isFinite(low) && Number.isFinite(high) && low <= high ? {low,high} : null];
     });
   const points = rows.filter(([,point]) => point);
   const settlement = !showProof && points.length && Number.isFinite(replay.settlement?.value) ?
@@ -350,7 +605,8 @@ function drawChart() {
   }
   const min = Math.min(...points.map(([,r]) => r.low ?? r.value),settlement ?? Infinity);
   const max = Math.max(...points.map(([,r]) => r.high ?? r.value),settlement ?? -Infinity,min+1);
-  const x = i => replay.frames.length <= 1 ? (left+right)/2 : left + i*(right-left)/(replay.frames.length-1);
+  const selectedSlot=visible.indexOf(selected);
+  const x = i => visible.length <= 1 ? (left+right)/2 : left + i*(right-left)/(visible.length-1);
   const y = v => bottom - (v-min)/(max-min)*(bottom-top);
   for (let i=0;i<=2;i++) {
     const v = min+(max-min)*i/2, at = y(v);
@@ -358,9 +614,9 @@ function drawChart() {
     ctx.beginPath(); ctx.moveTo(left-4,at); ctx.lineTo(right,at); ctx.stroke();
     ctx.fillText(Intl.NumberFormat("zh-CN",{notation:"compact",maximumFractionDigits:1}).format(v),12,at+3);
   }
-  if (selected >= 0 && points.some(([i])=>i===selected)) {
+  if (selectedSlot >= 0 && points.some(([i])=>i===selectedSlot)) {
     ctx.strokeStyle = "#817458";
-    ctx.beginPath(); ctx.moveTo(x(selected),top); ctx.lineTo(x(selected),bottom); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x(selectedSlot),top); ctx.lineTo(x(selectedSlot),bottom); ctx.stroke();
   }
   if (!showProof) {
     ctx.fillStyle = "#8dcadb33";
@@ -388,55 +644,109 @@ function drawChart() {
       ctx.lineTo(x(i),y(p[mode])) : ctx.moveTo(x(i),y(p[mode])));
     ctx.stroke();
     for (const [i,p] of points) {
-      ctx.beginPath(); ctx.arc(x(i),y(p[mode]),i===selected?4:2.5,0,Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(x(i),y(p[mode]),i===selectedSlot?4:2.5,0,Math.PI*2); ctx.fill();
     }
   }
 }
 
+function renderSettlementBoard(frame) {
+  const figure = $("settlement-board");
+  const visible = frame?.phase === "settlement";
+  figure.hidden = !visible;
+  if (!visible) return;
+  const value = replay.settlement?.value;
+  const label = "盲盒价值 " + (Number.isFinite(value) ? num(value) : "待核对");
+  const canvas = figure.querySelector("canvas");
+  const caption = figure.querySelector("figcaption");
+  const layout = frame.boardLayout;
+  canvas.hidden = true;
+  caption.textContent = label + " · 缺少可读取的整仓画面";
+  if (!frame.image || !layout?.region || !layout.reference) return;
+  const [x,y,w,h] = layout.region;
+  const [rw,rh] = layout.reference;
+  const photo = new Image();
+  photo.onload = () => {
+    if (replay.frames[selected] !== frame) return;
+    canvas.width = Math.max(1,Math.round(w * photo.width / rw));
+    canvas.height = Math.max(1,Math.round(h * photo.height / rh));
+    canvas.getContext("2d").drawImage(photo,x*photo.width/rw,y*photo.height/rh,
+      w*photo.width/rw,h*photo.height/rh,0,0,canvas.width,canvas.height);
+    canvas.hidden = false;
+    caption.textContent = label + " · 结算原图";
+  };
+  photo.src = frame.image;
+}
+
 function renderBoard() {
+  $("hidden-grade-result").textContent = "";
+  renderSettlementBoard(replay.frames[selected]);
   const {rows=10,cols=12} = replay.settings;
   const board = $("board");
   board.style.gridTemplate = `repeat(${rows},minmax(0,1fr)) / repeat(${cols},minmax(0,1fr))`;
+  board.style.aspectRatio = `${cols} / ${rows}`;
   const mode = $("board-mode").value;
   const layout = mode === "observed" ? compositeMarks() : working()?.[mode]?.layout || [];
-  const blank = mode === "observed" ? "点击格子，查看该位置的候选藏品。" :
+  const anchors=mode==="observed" ? new Set(layout.filter(mark=>!hasKnownFootprint(mark)).map(positionKey)) : new Set();
+  const blank = anchors.size ? "虚线标出物品左上角，点击可查看可能占几格。" :
+    mode === "observed" ? "点击格子，查看该位置的候选藏品。" :
     layout.length ? "这是可行盘面中的一个例子，点击格子可查询其他可能。" : "当前帧尚未找到可行盘面。";
-  $("board-note").textContent = blank;
+  $("board-note").textContent = jointMode ? "点击棋格加入组合，再点一次移除。最多可选 6 格。" : blank;
   let cells = "";
   for (let r=1;r<=rows;r++) for(let c=1;c<=cols;c++) {
     const key = r+","+c;
-    const active = selectedCell?.join(",") === key;
-    cells += `<button class="grid-cell ${active?"selected":""}" data-cell="${key}" aria-label="第 ${r} 行第 ${c} 列" aria-pressed="${active}"></button>`;
+    const order=jointMode ? jointCells.findIndex(cell=>cell.join(",")===key) : -1;
+    const active = jointMode ? order>=0 : selectedCell?.join(",") === key;
+    cells += `<button class="grid-cell ${active?"selected":""}" data-cell="${key}" aria-label="第 ${r} 行第 ${c} 列${anchors.has(key)?"，轮廓未知的物品左上角":""}" aria-pressed="${active}">${order<0?"":`<span class="pin-number">${order+1}</span>`}</button>`;
   }
   const pieces = layout.map(item => {
-    const left = (item.col-1)*100/cols, top = (item.row-1)*100/rows;
-    const w = (item.width || 1)*100/cols, h = (item.height || 1)*100/rows;
-    const rarity = rarities.includes(item.rarity) ? item.rarity : "";
-    const main = categoryIcon(item.category,true) || rarity || "·";
-    const extra = item.value != null ? num(item.value) : rarity;
-    return `<div class="piece ${rarity.toLowerCase()} ${!item.width && !item.cells?"partial":""}" title="${esc(item.category || "")}" style="left:${left}%;top:${top}%;width:calc(${w}% - 2px);height:calc(${h}% - 2px)"><div>${main}<small>${esc(extra)}</small></div></div>`;
+    const known = replay.catalog.find(entry=>entry.id===(item.item_id || item.id));
+    const offsets=mode==="observed" ? item.cells || known?.cells :
+      item.cells?.map(([r,c])=>[r-item.row,c-item.col]);
+    const width=item.width || known?.width || (offsets?.length ? Math.max(...offsets.map(p=>p[1]))+1 : 1);
+    const height=item.height || known?.height || (offsets?.length ? Math.max(...offsets.map(p=>p[0]))+1 : 1);
+    const grade=item.rarity || known?.rarity;
+    const rarity=rarities.includes(grade) ? grade : "";
+    const main = known?.icon && /^[A-Za-z0-9+/=]+$/.test(known.icon) ?
+      `<img class="board-art" src="data:image/png;base64,${known.icon}" alt="${esc(known.category || "藏品")}">` :
+      categoryIcon(item.category || known?.category,true) || rarity || "·";
+    const extra=item.value ?? known?.value;
+    const content=`<div>${main}<small>${esc(extra!=null ? num(extra) : rarity)}</small></div>`;
+    const piece=(dy,dx,w,h,label)=>`<div class="piece ${esc(rarity.toLowerCase())} ${anchors.has(positionKey(item))?"partial":""} ${known?.icon?"identified":""}"
+      style="left:${(item.col-1+dx)*100/cols}%;top:${(item.row-1+dy)*100/rows}%;width:calc(${w*100/cols}% - 2px);height:calc(${h*100/rows}% - 2px)">${label}</div>`;
+    if (offsets?.length && offsets.length<width*height)
+      return offsets.map(([dy,dx])=>piece(dy,dx,1,1,dy===0 && dx===0 ? content : "")).join("");
+    return piece(0,0,width,height,content);
   }).join("");
   board.innerHTML = cells + pieces;
-  board.querySelectorAll("[data-cell]").forEach(button => button.addEventListener("click",() => {
-    const previous = board.querySelector('.grid-cell.selected');
-    previous?.classList.remove("selected");
-    previous?.setAttribute("aria-pressed","false");
-    button.classList.add("selected");
-    button.setAttribute("aria-pressed","true");
-    selectedCell = button.dataset.cell.split(",").map(Number);
-    queryCell();
+  board.querySelectorAll("[data-cell]").forEach(button => button.addEventListener("click",event => {
+    const point=button.dataset.cell.split(",").map(Number);
+    if (jointMode) toggleJointCell(point);
+    else {
+      selectedCell=point;
+      cellSeconds=2;
+      renderBoard();
+      queryCell();
+    }
+    if (event.detail===0) board.querySelector(`[data-cell="${point}"]`)?.focus({preventScroll:true});
   }));
+  renderRosterAvailability();
 }
 
 async function queryCell(verify = false) {
-  if (!selectedCell) return;
+  if (!selectedCell || jointMode) return;
   const [row,col] = selectedCell, index = selected, generation = epoch;
   const key = [index,row,col].join(",");
+  clearTimeout(jointTimer);
   cellRequest?.abort();
   const request = cellRequest = new AbortController();
+  if (!replay.catalog.length) {
+    cellResult={error:"先导入本场图鉴，再查看候选藏品。"};
+    renderCell();
+    return;
+  }
   const cached = cellCache.get(key);
   if (!verify) cellLimit = 20;
-  if (!verify && cached) {
+  if (!verify && cached && !cached.preview) {
     cellResult = cached;
     renderCell();
     return;
@@ -444,12 +754,30 @@ async function queryCell(verify = false) {
   cellResult = verify && cellResult ? {...cellResult,verifying:true,error:undefined} : {loading:true};
   renderCell();
   try {
-    const answer = await api("inspect", {replay:solverInput(),index,row,col,
-      mode:verify ? "verify" : "preview",seconds:budget()}, request.signal);
+    const continuation=verify && cached?.preview===false && (cached.unresolved.length || cached.empty==="unknown")
+      ? {remaining_ids:cached.unresolved.map(item=>item.id),check_empty:cached.empty==="unknown"} : undefined;
+    const answer = !verify && cached ? cached : await api("inspect", {
+      replay:{...solverInput(),settlement:replay.settlement},index,row,col,
+      mode:verify ? "verify" : "preview",seconds:cellSeconds,...continuation}, request.signal);
     if (request.signal.aborted || epoch !== generation) return;
+    if (continuation) {
+      const proven=new Map([...cached.proven,...answer.proven].map(item=>[item.id,item]));
+      const excluded=new Set([...cached.excluded,...answer.excluded]);
+      answer.proven=[...proven.values()];
+      answer.excluded=[...excluded];
+      answer.excluded_count=excluded.size;
+      answer.unresolved=answer.unresolved.filter(item=>!proven.has(item.id) && !excluded.has(item.id));
+      if (!continuation.check_empty) answer.empty=cached.empty;
+      if (proven.size || answer.empty==="possible") answer.board_status="possible";
+      else if (!answer.unresolved.length && answer.empty==="excluded") answer.board_status="infeasible";
+    }
     if (!cached && cellCache.size >= 36) cellCache.delete(cellCache.keys().next().value);
     cellCache.set(key,answer);
     cellResult = answer;
+    if (!verify && replay.catalog.length) {
+      cellResult={...answer,verifying:true};
+      jointTimer=setTimeout(()=>{if(!request.signal.aborted && epoch===generation) queryCell(true);},200);
+    }
   } catch (error) {
     if (request.signal.aborted || epoch !== generation) return;
     cellResult = {...(cached || {}),error:error.message};
@@ -481,7 +809,7 @@ function inlineClue(text) {
 }
 
 function clueTitle(clue) {
-  const metric={count:"件数",cells:"总占格",value:"总价值",average:"平均单件价值"}[clue.kind];
+  const metric={count:"件数",cells:"总占格",value:"总价值",average:clue.metric==="per_cell" ? "每格均价" : "平均单件价值"}[clue.kind];
   if (metric && clue.value != null) {
     const group=clue.where || {};
     const scope=[group.categories?.length ? group.categories.join("、")+"类" : "",
@@ -490,11 +818,26 @@ function clueTitle(clue) {
     const unit={count:"件",cells:"格"}[clue.kind] || "";
     return (scope || "所有")+"藏品的"+metric+"为"+num(Number(clue.value))+unit;
   }
-  return (clue.text || kinds[clue.kind] || "").replace(/\s+/g,"").replaceAll("轮廊","轮廓");
+  const text=(clue.text || kinds[clue.kind] || "").replace(/\s+/g,"").replaceAll("轮廊","轮廓");
+  if (clue.kind==="reveal" && Array.isArray(clue.possible_anchors)) {
+    return text+" · 可能起点 "+clue.possible_anchors.length+" 处";
+  }
+  if (clue.kind==="reveal" && Array.isArray(clue.excluded_anchors))
+    return text+" · 已排除起点 "+clue.excluded_anchors.length+" 处";
+  if (clue.kind==="all") {
+    const count=new Set((clue.targets || []).map(String)).size;
+    if (clue.enabled!==false && clue.value!=null && clue.value!=="" && Number(clue.value)===count)
+      return text+" · 已确认 "+count+" 处";
+    if (count) return text+" · 已标出 "+count+" 处，名单待核对";
+    return text+" · 位置待核对";
+  }
+  return text;
 }
 
 function frameCaption(frame) {
   const label=String(frame.label || "").trim();
+  if (frame.phase==="settlement" && Number.isFinite(replay.settlement?.value))
+    return {type:"结算",lines:["已确认盲盒价值 "+num(replay.settlement.value)]};
   if (frame.ability?.name) return {type:sourceLabels.ability,lines:[frame.ability.name]};
   if (frame.phase==="board") return {type:"棋盘观察",lines:[label]};
   if (frame.observation==="opening") return {type:"开局",lines:[label.replace(/^开局\s*[·：:]?\s*/,"") || "棋盘基线"]};
@@ -524,57 +867,440 @@ function miniatureShape(item) {
   return `<span class="shape-mini" style="--dots:${cols}" role="img" aria-label="占 ${filled.size} 格">${cells.join("")}</span><span class="shape-size">${w}×${h}</span>`;
 }
 
-function itemCard(item, status = "", action = "") {
+function itemTitle(item) {
+  if (!item) return "未识别藏品";
+  return item.name || (!/^(scan-|item-[0-9a-f]{7}$)/i.test(item.id) && item.id) || item.category || "未填品类";
+}
+
+function itemCard(item, status = "", action = "", similar = false) {
   const safeIcon = item.icon && /^[A-Za-z0-9+/=]+$/.test(item.icon);
   const rarity = rarities.includes(item.rarity) ? item.rarity.toLowerCase() : "";
   const value = typeof item.value === "number" ? num(item.value) : "—";
   return `<article class="item-card ${rarity}">
     <div class="item-image">${safeIcon ? `<img src="data:image/png;base64,${item.icon}" loading="lazy" alt="">` : miniatureShape(item)}${rarityBadge(item.rarity)}</div>
-    <div class="item-name">${categoryIcon(item.category)}${esc(item.category || "未填品类")}</div>
+    <div class="item-name" title="${esc(item.category)}">${categoryIcon(item.category)}${esc(itemTitle(item))}</div>
     <div class="item-price-line"><strong>${value}</strong>${safeIcon ? `<span>${miniatureShape(item)}</span>` : ""}</div>
-    ${action ? "" : `<div class="item-id-label" title="${esc(item.id)}">${esc(item.id)}</div>`}
+    ${action || item.id===itemTitle(item) ? "" : `<div class="item-id-label" title="${esc(item.id)}">图鉴编号 ${esc(item.id)}</div>`}
     ${status ? tag(status,status === "已证可行" ? "proof-ok" : "proof-wait") : ""}
+    ${similar ? tag("图像相似") : ""}
     ${item.witness ? `<small class="timing">可从 R${item.witness.row} C${item.witness.col} 摆放</small>` : ""}
     ${action}
   </article>`;
 }
 
+const cellText = ([r,c]) => `R${r} C${c}`;
+
+function setInspectionMode(joint, cells) {
+  clearTimeout(jointTimer);
+  cellRequest?.abort();
+  jointMode=joint;
+  if (cells) jointCells=cells;
+  else if (joint && !jointCells.length && selectedCell) jointCells=[selectedCell];
+  else if (!joint && !selectedCell && jointCells.length) selectedCell=jointCells[0];
+  renderBoard();
+  if (joint) scheduleJoint();
+  else {
+    renderCell();
+    if (selectedCell) queryCell();
+  }
+}
+
+function toggleJointCell(point) {
+  const index=jointCells.findIndex(cell=>cell.join(",")===point.join(","));
+  if (index>=0) jointCells.splice(index,1);
+  else if (jointCells.length<6) jointCells.push(point);
+  else { notify("一次可推演 6 格，请先移除一个位置。");return; }
+  renderBoard();
+  scheduleJoint();
+}
+
+function scheduleJoint() {
+  clearTimeout(jointTimer);
+  cellRequest?.abort();
+  jointSeconds=2;
+  jointLimit=40;
+  jointVisible=20;
+  jointResult=undefined;
+  renderCell();
+  if (jointMode && jointCells.length>=2 && replay.catalog.length) {
+    jointTimer=setTimeout(()=>queryJoint(),200);
+  }
+}
+
+async function queryJoint(extend=false) {
+  if (!jointMode || jointCells.length<2) return;
+  cellRequest?.abort();
+  const request=cellRequest=new AbortController(), generation=epoch;
+  const previous=extend ? jointResult?.combinations || [] : [];
+  const cursor=extend ? jointResult?.cursor : undefined;
+  if (extend) {
+    jointSeconds=Math.min(20,jointSeconds*2);
+    jointLimit=Math.min(200,jointLimit*2);
+  }
+  jointResult={...jointResult,loading:true,error:undefined};
+  renderCell();
+  try {
+    const result=await api("combinations",{replay:{...solverInput(),settlement:replay.settlement},
+      index:selected,cells:jointCells,seconds:jointSeconds,limit:jointLimit,cursor},request.signal);
+    if (request.signal.aborted || epoch!==generation) return;
+    if (previous.length) {
+      const unique=new Map([...previous,...result.combinations].map(combo=>[
+        JSON.stringify(combo.picks.map(p=>p ? [p.id,p.row,p.col] : null)),combo]));
+      result.combinations=[...unique.values()];
+      result.board_status="possible";
+    }
+    jointResult=result;
+  } catch(error) {
+    if (request.signal.aborted || epoch!==generation) return;
+    jointResult={...jointResult,loading:false,error:error.message};
+  }
+  renderCell();
+}
+
+function relatedPositions() {
+  const panel=$("related-positions");
+  panel.hidden=true;
+  panel.replaceChildren();
+  if (jointMode || !selectedCell) return;
+  const marks=compositeMarks(), groups=new Map();
+  const covering=markAt(marks,...selectedCell);
+  const selectedKey=covering ? [covering.row,covering.col].join(",") : selectedCell.join(",");
+  for (const frame of replay.frames.slice(0,selected+1)) for (const clue of frame.clues || []) {
+    if (clue.enabled===false || clue.kind==="note") continue;
+    let points=clue.targets || [];
+    // A category/grade-wide statistic also links separately revealed items of that kind.
+    if (!points.length && ["count","cells","average","value"].includes(clue.kind)) {
+      const fields=Object.entries(clue.where || {});
+      if (!fields.length || fields.some(([k])=>!["categories","rarities"].includes(k))) continue;
+      points=marks.filter(m=>{
+        const info=replay.catalog.find(item=>item.id===m.item_id);
+        return fields.every(([k,vs])=>vs.includes(k==="categories" ? m.category||info?.category : m.rarity||info?.rarity));
+      }).map(m=>[m.row,m.col]);
+    }
+    const unique=[...new Map(points.map(pos=>[pos.join(","),pos])).values()];
+    if (!unique.some(pos=>pos.join(",")===selectedKey)) continue;
+    if (!clue.targets?.length && (unique.length<2 || unique.length>6)) continue;
+    const key=unique.map(pos=>pos.join(",")).sort().join(";");
+    const group=groups.get(key) || {points:unique,labels:new Set()};
+    const source=clue.source?.character || sourceLabels[clue.source?.phase || frame.phase];
+    const title=clueTitle(clue);
+    const evidence=clue.source?.association;
+    const observed=Number.isFinite(evidence?.beforeTime) && Number.isFinite(evidence?.afterTime) ?
+      timeText(evidence.beforeTime)+"–"+timeText(evidence.afterTime) : timeText(frame.time);
+    group.labels.add([observed,source && !title.startsWith(source) ? source : "",title].filter(Boolean).join(" · "));
+    groups.set(key,group);
+  }
+  if (!groups.size) return;
+  panel.hidden=false;
+  for (const {points,labels} of groups.values()) {
+    const label=[...labels].join(" · ");
+    const row=document.createElement("div");
+    const text=document.createElement("span");
+    text.textContent=label;
+    row.append(text);
+    if (points.length>=2 && points.length<=6) {
+      const action=document.createElement("button");
+      action.textContent="联查 "+points.map(cellText).join("、");
+      action.title=label;
+      action.onclick=()=>setInspectionMode(true,[...points]);
+      row.append(action);
+    }
+    panel.append(row);
+  }
+}
+
+function comboRow(combo,items) {
+  const grouped=new Map();
+  combo.picks.forEach((pick,i)=>{
+    const key=pick ? [pick.row,pick.col].join(",") : "empty";
+    if (!grouped.has(key)) grouped.set(key,{pick,positions:[]});
+    grouped.get(key).positions.push(i+1);
+  });
+  const choices=[...grouped.values()].map(({pick,positions})=>{
+    const item=items.get(pick?.id);
+    const icon=item?.icon && /^[A-Za-z0-9+/=]+$/.test(item.icon) ?
+      `<img src="data:image/png;base64,${item.icon}" alt="" loading="lazy">` : "";
+    return `<div class="combo-item"><span class="combo-slots">${positions.join("+")}</span>${icon}
+      <span title="${esc(pick?.id || "")}">${esc(pick ? itemTitle(item) : "空格")}
+      <small>${pick ? esc(item?.rarity||"")+" · "+num(item?.value)+" · 左上 "+cellText([pick.row,pick.col]) : "未占用"}</small></span></div>`;
+  }).join("");
+  return `<tr><td>${choices}</td><td class="combo-total">${num(combo.selected_value)}</td><td>${num(combo.board_value)}</td></tr>`;
+}
+
+function renderJoint() {
+  const panel=$("cell-result"), selection=$("joint-selection");
+  $("cell-label").textContent=`已选 ${jointCells.length} / 6 格`;
+  selection.replaceChildren();
+  jointCells.forEach((cell,i)=>{
+    const chip=document.createElement("button");
+    chip.textContent=`${i+1} · ${cellText(cell)} ×`;
+    chip.setAttribute("aria-label","移除 "+cellText(cell));
+    chip.onclick=()=>toggleJointCell(cell);
+    selection.append(chip);
+  });
+  if (!replay.catalog.length || jointCells.length<2) {
+    panel.innerHTML='<p class="muted">'+(!replay.catalog.length ? "先导入本场图鉴。" : "点击两个或更多棋格，查看能出现在同一盘的组合。")+"</p>";
+    return;
+  }
+  const data=jointResult;
+  const combos=data?.combinations || [];
+  const items=new Map(replay.catalog.map(item=>[item.id,item]));
+  const reason = data?.board_status==="infeasible" ? "当前线索下整盘无解，请核对已采用的线索和标记。" :
+    data?.complete ? "已穷尽所选位置的组合。" : data?.stop_reason==="limit" ? "已达本次搜索上限，组合尚未列全。" :
+    data?.stop_reason==="timeout" ? "已到搜索时限，其他组合仍待核验。" : "";
+  panel.innerHTML=`<div class="proof-strip">${tag("已证可行 "+num(combos.length)+" 组","proof-ok")}
+    ${data?.loading || !data ? tag("正在联合验证…","proof-wait") : ""}
+    ${data && !data.loading && !data.complete ? '<button id="extend-joint">继续搜索</button>' : ""}</div>
+    ${data?.error ? `<p role="alert">${esc(data.error)}</p>` : ""}
+    ${reason ? `<p class="muted">${reason}</p>` : ""}
+    ${combos.length ? `<p class="muted">同一件藏品只计一次。整盘示例包含其余位置的藏品，总价可能随摆法变化。</p>
+      <div class="joint-table"><table><thead><tr><th>位置与藏品</th><th>所选合计</th><th>整盘示例</th></tr></thead>
+      <tbody>${combos.slice(0,jointVisible).map(combo=>comboRow(combo,items)).join("")}</tbody></table></div>` : ""}
+    ${combos.length>jointVisible ? `<button id="more-joint">更多已验证组合（${num(combos.length-jointVisible)}）</button>` : ""}`;
+  $("extend-joint")?.addEventListener("click",()=>queryJoint(true));
+  $("more-joint")?.addEventListener("click",()=>{jointVisible+=20;renderJoint();});
+}
+
+function footprintFacts(data) {
+  const confirmed=new Set(data.proven.map(item=>item.area));
+  const waiting=new Set(data.unresolved.map(item=>item.area).filter(area=>!confirmed.has(area)));
+  const list=areas=>[...areas].sort((a,b)=>a-b).join("、")+" 格";
+  const facts=[];
+  if (confirmed.size) facts.push(["已证可行占格",list(confirmed)]);
+  if (waiting.size) facts.push([data.preview?"位置筛选后的占格":"待验证占格",list(waiting)]);
+  const byArea=new Map();
+  for (const item of [...data.proven,...data.unresolved]) {
+    if (!byArea.has(item.area)) byArea.set(item.area,new Set());
+    byArea.get(item.area).add(item.width+"×"+item.height);
+  }
+  const sizes=[...byArea.keys()].sort((a,b)=>a-b).map(area=>
+    `<div><dt>${area} 格</dt><dd>${[...byArea.get(area)].sort().join("、")}</dd></div>`);
+  return {facts, detail:sizes.length ? `<details class="footprint-options"><summary>查看候选宽高</summary>
+    <dl class="fact-grid">${sizes.join("")}</dl></details>` : ""};
+}
+
+function categoryRevealsAt(mark,frames) {
+  const allowed=[], excluded=new Set(mark.excluded_categories || []);
+  const position=positionKey(mark);
+  for (const frame of frames) for (const clue of frame.clues || []) {
+    const where=clue.where || {};
+    if (clue.enabled===false || !where.categories?.length ||
+        Object.entries(where).some(([key,values])=>key!=="categories" && values?.length)) continue;
+    if (clue.kind==="reveal" && (
+        (Array.isArray(clue.possible_anchors) && !clue.possible_anchors.some(pos=>String(pos)===position)) ||
+        clue.excluded_anchors?.some(pos=>String(pos)===position))) {
+      for (const category of where.categories) excluded.add(category);
+    }
+    if (clue.kind!=="all") continue;
+    const targets=new Set((clue.targets || []).map(String));
+    if (targets.has(position)) allowed.push(where.categories);
+    else if (clue.value!=null && clue.value!=="" && targets.size===Number(clue.value))
+      for (const category of where.categories) excluded.add(category);
+  }
+  return {allowed,excluded};
+}
+
+function sameCategoryScope(clue,category) {
+  const where=clue.where || {};
+  return clue.enabled!==false && where.categories?.length===1 && where.categories[0]===category &&
+    Object.entries(where).every(([key,values])=>key==="categories" || !values?.length);
+}
+
+function exactCategoryRoster(frames,category) {
+  for (const frame of frames) for (const clue of frame.clues || []) {
+    if (!sameCategoryScope(clue,category)) continue;
+    const targets=new Set((clue.targets || []).map(String));
+    if (clue.kind==="all" && clue.value!=null && clue.value!=="" && targets.size===Number(clue.value)) return targets;
+    if (clue.kind==="reveal" && Array.isArray(clue.possible_anchors) &&
+        clue.possible_anchors.every(pos=>targets.has(String(pos)))) return targets;
+  }
+}
+
+function rosterChoices(category,marks,frames,catalog) {
+  const items=new Map(catalog.map(item=>[item.id,item]));
+  const exact=exactCategoryRoster(frames,category);
+  return marks.map(mark=>{
+    const key=positionKey(mark), known=mark.category || items.get(mark.item_id)?.category;
+    const rules=categoryRevealsAt(mark,frames);
+    const required=known===category || Boolean(exact?.has(key)) ||
+      rules.allowed.some(names=>names.length===1 && names[0]===category);
+    const excluded=Boolean((known && known!==category) || rules.excluded.has(category) ||
+      rules.allowed.some(names=>!names.includes(category)) || (exact && !exact.has(key)));
+    return {row:mark.row,col:mark.col,required,excluded,rarity:mark.rarity,category:known};
+  }).sort((a,b)=>a.row-b.row || a.col-b.col);
+}
+
+function renderRosterAvailability() {
+  const panel=$("category-roster"), frame=replay.frames[selected];
+  panel.hidden=!frame || (liveOnly && !liveRosterContext) || !replay.catalog.length;
+  if (!panel.hidden) {
+    const frames=replay.frames.slice(0,selected+1);
+    const status=[];
+    for (const category of categories) {
+      const exact=exactCategoryRoster(frames,category);
+      if (exact) {status.push(category+" "+exact.size+" 件已核对");continue;}
+      const rules=frames.flatMap(f=>f.clues || []).filter(c=>sameCategoryScope(c,category));
+      const bounded=rules.filter(c=>c.kind==="reveal" && Array.isArray(c.possible_anchors));
+      if (bounded.length) {
+        const possible=bounded.map(c=>new Set(c.possible_anchors.map(String)));
+        const count=[...possible[0]].filter(pos=>possible.every(set=>set.has(pos))).length;
+        status.push(category+" 已限于 "+count+" 个可能起点");
+      } else if (rules.some(c=>c.kind==="all" || c.selection==="all") ||
+          yeSkillAtFrame()?.rounds?.some(r=>r.category===category)) {
+        status.push(category+" 全部位置待核对");
+      }
+    }
+    $("roster-status").textContent=status.join(" · ");
+  }
+  if (rosterDraft && (rosterDraft.frame!==frame || panel.hidden || rosterDraft.replay!==replay)) {
+    panel.open=false;
+    rosterDraft=undefined;
+  }
+}
+
+function renderRosterChoices() {
+  const frame=replay.frames[selected];
+  if (!frame || $("category-roster").hidden) return;
+  const category=$("roster-category").value;
+  $("roster-anchors").replaceChildren();
+  $("roster-confirm").disabled=true;
+  $("roster-hint").textContent="";
+  rosterDraft=undefined;
+  if (!category) return;
+  const frames=replay.frames.slice(0,selected+1);
+  const exact=exactCategoryRoster(frames,category);
+  if (exact) {
+    $("roster-hint").textContent=`已核对全部 ${category}，共 ${exact.size} 件。`+
+      [...exact].map(key=>cellText(key.split(","))).join("、");
+    return;
+  }
+  const choices=rosterChoices(category,compositeMarks(),frames,replay.catalog);
+  const required=choices.filter(m=>m.required), conflict=required.find(m=>m.excluded);
+  if (conflict) {
+    $("roster-hint").textContent=cellText([conflict.row,conflict.col])+" 的品类证据有冲突，请先核对该帧。";
+    return;
+  }
+  const available=choices.filter(m=>!m.excluded);
+  rosterDraft={frame,replay,category};
+  $("roster-hint").textContent="请对照游戏核对所有左上角。已确定的同品类位置已勾选，漏读的位置可先在工作台补标。";
+  for (const mark of available) {
+    const label=document.createElement("label"), input=document.createElement("input");
+    input.type="checkbox";
+    input.value=positionKey(mark);
+    input.checked=input.disabled=mark.required;
+    label.append(input,cellText([mark.row,mark.col])+" "+(mark.rarity || "")+(mark.required?" · 已确定":""));
+    $("roster-anchors").append(label);
+  }
+  updateRosterCount();
+}
+
+function updateRosterCount() {
+  const count=$("roster-anchors").querySelectorAll("input:checked").length;
+  $("roster-confirm").textContent=count ? `确认全部 ${count} 件的位置` : "确认该品类共 0 件";
+  $("roster-confirm").disabled=!rosterDraft;
+}
+
+$("category-roster").addEventListener("toggle",()=>{
+  if (!$("category-roster").open) {rosterDraft=undefined;return;}
+  $("roster-category").innerHTML=optionList(categories,"","选择品类");
+  renderRosterChoices();
+});
+$("roster-category").addEventListener("change",renderRosterChoices);
+$("roster-anchors").addEventListener("change",updateRosterCount);
+bind("roster-confirm",async()=>{
+  const draft=rosterDraft, index=selected;
+  if (!draft || draft.frame!==replay.frames[index] || draft.replay!==replay) throw Error("画面已切换，请重新核对位置。");
+  const targets=[...$("roster-anchors").querySelectorAll("input:checked")].map(input=>input.value.split(",").map(Number));
+  const category=draft.category;
+  if (!targets.length && !confirm(`确认本局没有${category}？所有位置都会排除该品类。`)) return;
+  if (liveOnly) {
+    if (!liveRosterContext) throw Error("请在实时棋盘的最新一帧核对。");
+    await api("live-ability",{...liveRosterContext,action:"confirm_category_positions",frameId:draft.frame.id,category,targets});
+  } else {
+    const revision=epoch;
+    const {clue}=await api("category-roster",{replay:solverInput(),index,frameId:draft.frame.id,category,targets});
+    if (revision!==epoch || selected!==index || replay!==draft.replay || replay.frames[index]!==draft.frame)
+      throw Error("画面已切换，请重新核对位置。");
+    draft.frame.clues.push(clue);
+    invalidate(index);
+    chooseFrame(index);
+    await persistArchive();
+  }
+  $("category-roster").open=false;
+  notify(`已核对 ${targets.length} 件${category}，其余物品起点已排除该品类。`);
+},()=>{$("roster-confirm").disabled=!rosterDraft;});
+
 function renderCell() {
-  $("cell-label").textContent = selectedCell ? "R"+selectedCell[0]+" · C"+selectedCell[1] : "未选择";
+  $("inspect-single").setAttribute("aria-pressed",String(!jointMode));
+  $("inspect-joint").setAttribute("aria-pressed",String(jointMode));
+  $("joint-selection").hidden=!jointMode;
+  const scope=$("inspection-scope");
+  scope.hidden=replay.complete || !replay.catalog.length;
+  scope.textContent=scope.hidden ? "" : `本场图鉴尚未确认完整。候选与组合仅在已导入的 ${num(replay.catalog.length)} 条藏品中核验。`;
+  relatedPositions();
+  if (jointMode) {
+    cancelCellArt();
+    $("verify-cell").hidden=true;
+    renderJoint();
+    return;
+  }
+  $("cell-label").textContent = selectedCell ? cellText(selectedCell) : "未选位置";
   const data = cellResult;
   const verify = $("verify-cell");
-  verify.hidden = !data?.unresolved || (!data.preview && !data.unresolved.length && data.empty !== "unknown");
+  verify.hidden = !data?.unresolved || data.verifying || (!data.preview && !data.unresolved.length && data.empty !== "unknown");
   verify.disabled = Boolean(data?.verifying);
-  verify.textContent = data?.verifying ? "正在验证…" : data?.preview ? "验证整盘可行性" : "再次验证";
+  verify.textContent = cellSeconds<20 ? "延长验证" : "重新验证";
   if (!data?.unresolved) {
+    cancelCellArt();
     $("cell-result").innerHTML = `<p class="muted">${esc(data?.error || (data?.loading?"正在筛选位置候选…":"点击棋盘格子，查看该位置的候选藏品。"))}</p>`;
     return;
   }
   const possible = [...data.proven,...data.unresolved];
   const ids = new Map(replay.catalog.map(item=>[item.id,item]));
+  const scores=inspectionArtScores(data,ids);
+  if (scores?.size) possible.sort((a,b)=>(scores.get(b.id)||0)-(scores.get(a.id)||0));
   const values = possible.map(x=>x.value);
-  const valueRange = values.length ? `${num(Math.min(...values))}–${num(Math.max(...values))}` : "—";
-  const empty = {possible:"可为空",unknown:"空格待验证",excluded:"该格必有占用"}[data.empty];
+  const low=Math.min(...values), high=Math.max(...values);
+  const valueRange = values.length ? (low===high ? num(low) : `${num(low)}–${num(high)}`) : "—";
+  const empty = data.board_status==="infeasible" ? "整盘无解" :
+    {possible:"可为空",unknown:"空格待验证",excluded:"该格必有占用"}[data.empty];
   const proven = new Set(data.proven.map(item=>item.id));
   const grades = rarities.filter(grade=>possible.some(item=>item.rarity === grade));
   const categoriesHere = [...new Set(possible.map(item=>item.category))];
+  const covering=selectedCell && markAt(compositeMarks(),...selectedCell);
+  const atAnchor=covering && positionKey(covering)===String(selectedCell) && covering;
+  const identity=covering && ids.get(covering.item_id);
+  const identityLabel=identity && covering.identity_source==="board_art"
+    ? "实物图已匹配" : "已绑定图鉴";
+  const unknownShape=atAnchor && !hasKnownFootprint(atAnchor);
+  const shape=unknownShape ? footprintFacts(data) : {facts:[],detail:""};
+  // A footprint can have holes. An exclusion for its origin may only be shown
+  // on an interior cell when no remaining item of that category covers it.
+  const inspectedOrigin=covering || (selectedCell && {row:selectedCell[0],col:selectedCell[1]});
+  const exclusions=inspectedOrigin ? [...categoryRevealsAt(inspectedOrigin,replay.frames.slice(0,selected+1)).excluded]
+    .filter(category=>!categoriesHere.includes(category)) : [];
   const cards = possible.slice(0,cellLimit).map(item=>itemCard({...ids.get(item.id),...item},
-    proven.has(item.id) ? "已证可行" : data.preview ? "" : "待验证")).join("");
+    proven.has(item.id) ? "已证可行" : "待验证","",scores?.has(item.id))).join("");
   $("cell-result").innerHTML = `${factsGrid([
-    ["位置",data.coverage==="anchor"?"已揭示藏品左上角":"覆盖选中格"],
-    ["候选价格",valueRange],
+    ["位置",unknownShape?"藏品左上角 · 轮廓未揭示":data.coverage==="anchor"?"已揭示藏品左上角":"覆盖选中格"],
+    ...(identity ? [["藏品身份",tag(identityLabel,"proof-ok")+" "+esc(itemTitle(identity))+" · "+num(identity.value)]] : []),
+    ...shape.facts,
+    [data.unresolved.length ? "候选价格（含待证）" : "可行价格",valueRange],
     ["品质",grades.length ? tagList(grades.map(rarityBadge)) : "—"],
-    ["品类",categoriesHere.length ? tagList(categoriesHere.map(categoryTag)) : "—"]
-  ])}
+    ["品类",categoriesHere.length ? tagList(categoriesHere.map(categoryTag)) : "—"],
+    ...(exclusions.length ? [["已排除品类",tagList(exclusions.map(categoryTag))]] : [])
+  ])}${shape.detail}
   <div class="proof-strip">
+    ${Number.isInteger(data.local_excluded_count) ? tag("位置与线索排除 "+num(data.local_excluded_count),"proof-no") : ""}
     ${data.preview ? tag("位置筛选 · "+num(possible.length),"proof-wait") :
-      tag("已证可行 "+num(data.proven.length),"proof-ok")+tag("待证 "+num(data.unresolved.length),"proof-wait")+tag("排除 "+num(data.excluded_count),"proof-no")}
+      tag("已证可行 "+num(data.proven.length),"proof-ok")+tag("待证 "+num(data.unresolved.length),"proof-wait")+tag("整盘验证另排除 "+num(Math.max(0,data.excluded_count-(data.local_excluded_count||0))),"proof-no")}
     ${tag(empty)}
     ${data.timing_ms ? `<span class="timing">本机计算 ${num(data.timing_ms.total)} ms</span>` : ""}
   </div>
   ${data.error ? `<p class="muted">${esc(data.error)}</p>` : ""}
-  ${data.verifying ? '<p class="muted">正在验证整盘约束，当前候选仍可查看。</p>' : ""}
-  ${cards ? `<div class="item-grid">${cards}</div>` : '<p class="muted">这个位置没有符合条件的藏品。</p>'}
+  ${data.verifying ? '<p class="muted">正在用截至本帧的线索核验整盘…</p>' : ""}
+  ${!data.preview && data.unresolved.length ? '<p class="muted">尚未判定的条目保留在「待验证」中。</p>' : ""}
+  ${cards ? `<div class="item-grid">${cards}</div>` : data.board_status==="infeasible" ? '<p class="muted">当前整盘无解，请核对本帧及此前采用的线索、棋盘标记和图鉴。</p>' : '<p class="muted">这个位置没有符合条件的藏品。</p>'}
   ${possible.length > cellLimit ? `<button id="more-cell-items">更多候选（${num(possible.length - cellLimit)}）</button>` : ""}`;
   $("more-cell-items")?.addEventListener("click",()=>{cellLimit+=20;renderCell();});
 }
@@ -594,10 +1320,17 @@ function selectorTags(where) {
 
 function clueDisplay(clue) {
   if (["count","cells","value","average","all"].includes(clue.kind) && clue.value != null && clue.value !== "") {
-    const unit = {count:" 件",cells:" 格",average:" / 件",all:" 件"}[clue.kind] || "";
+    const unit = {count:" 件",cells:" 格",average:clue.metric==="per_cell" ? " / 格" : " / 件",all:" 件"}[clue.kind] || "";
     return `<strong>${num(Number(clue.value))}${unit}</strong>`;
   }
-  if (clue.kind === "extreme") return tag(({area:"占格最多",rarity:"品质最高",value:"价值最高"})[clue.metric] || "极值");
+  if (clue.kind === "extreme") {
+    const label=({area:"占格最多",rarity:"品质最高",value:"价值最高"})[clue.metric] || "极值";
+    if (clue.maximum!=null) return tag(label+" "+clue.maximum);
+    if (clue.sample_metric) return tag(label)+tag("其中一件"+(clue.sample_metric==="area" ? "占 "+num(clue.value)+" 格" : "价值 "+num(clue.value)));
+    return tag(label);
+  }
+  if (clue.kind==="reveal" && Array.isArray(clue.possible_anchors)) return tag("可能起点 "+clue.possible_anchors.length+" 处");
+  if (clue.kind==="reveal" && Array.isArray(clue.excluded_anchors)) return tag("已排除起点 "+clue.excluded_anchors.length+" 处");
   if (clue.kind === "note") return `<span class="muted">${esc(clue.text || "备注")}</span>`;
   return clue.targets?.length ? "" : "待补充";
 }
@@ -606,6 +1339,7 @@ function renderDiagnostics() {
   const result = working();
   const {rows,cols,prefix,min_items:minimum,exclude} = replay.settings;
   const frames = replay.frames.slice(0,selected+1);
+  const targetNotes = FramePicker.extremeTargetNotes(frames,combineReviewMarks(frames),replay.catalog);
   const constraints = new Map();
   for (const frame of frames) for (const c of frame.clues || []) {
     if (c.enabled !== false && c.kind !== "note") constraints.set(c.id || c,{clue:c,frame});
@@ -614,18 +1348,22 @@ function renderDiagnostics() {
   $("constraint-caption").textContent = constraints.size ? constraints.size+" 条已采用线索" : "当前帧没有数值或揭示约束";
   const rowsHtml = [...constraints.values()].map(({clue,frame})=>{
     const quantities = pairs.get(clue.id);
+    const denominator = clue.metric==="per_cell" ? "占格数" : "件数";
     const targets = (clue.targets || []).map(([r,c])=>tag(`R${r} C${c}`));
     return `<tr>
       <td><time>${timeText(frame.time)}</time><div class="timing">${esc(phaseNames[clue.source?.phase || frame.phase] || frame.label)}</div></td>
-      <td>${tag(kinds[clue.kind] || clue.kind)}</td>
+      <td>${tag(clue.kind==="average" && clue.metric==="per_cell" ? "每格均价" : kinds[clue.kind] || clue.kind)}</td>
       <td>${selectorTags(clue.where)}</td>
       <td>${clueDisplay(clue)}${targets.length ? tagList(targets) : ""}
-      ${quantities?.length ? `<details><summary>${quantities.length} 组件数与总价</summary><div class="mini-table"><table>
-        <thead><tr><th>件数</th><th>总价</th></tr></thead><tbody>${quantities.map(([n,v])=>`<tr><td>${num(n)}</td><td>${num(v)}</td></tr>`).join("")}</tbody>
+      ${clue.live_status ? `<div class="timing">${esc(clue.live_status)}</div>` : ""}
+      ${quantities?.length ? `<details><summary>${quantities.length} 组${denominator}与总价</summary><div class="mini-table"><table>
+        <thead><tr><th>${denominator}</th><th>总价</th></tr></thead><tbody>${quantities.map(([n,v])=>`<tr><td>${num(n)}</td><td>${num(v)}</td></tr>`).join("")}</tbody>
       </table></div></details>` : ""}</td>
     </tr>`;
   }).join("");
-  $("constraint-view").innerHTML = `${factsGrid([
+  const pending = targetNotes.map(({clue,frame,note,basis})=>
+    `<p><time>${timeText(frame.time)}</time> · ${inlineClue(clueTitle(clue))}<br><strong>${esc(note)}</strong> · ${esc(basis)}</p>`).join("");
+  $("constraint-view").innerHTML = `${pending}${factsGrid([
     ["棋盘",`${rows} 行 × ${cols} 列`],
     ["摆放",prefix ? "不重叠、连续填充" : "不重叠"],
     ["最少藏品",num(minimum)+" 件"],
@@ -634,7 +1372,9 @@ function renderDiagnostics() {
   const estimate = result?.estimate;
   const proof = result && result.lower.status !== "NOT_REQUESTED";
   const duration = seconds => Number.isFinite(seconds) ? num(Math.round(seconds*1000))+" ms" : "—";
-  const prior = estimate?.prior_rounds > 0 ? `富豪场实录 ${num(estimate.prior_rounds)} 局与图鉴` : "等权图鉴";
+  const priorLabels = {rich_item:"富豪场逐件校准", rich_split:"富豪场整仓分项估价", rich_layout:"富豪场可行整仓"};
+  const priorLabel = priorLabels[replay.settings?.valuation_prior] || "富豪场实录";
+  const prior = estimate?.prior_rounds > 0 ? `${priorLabel} ${num(estimate.prior_rounds)} 局与图鉴` : "等权图鉴";
   const fitShown = referenceValue(result) && Number.isFinite(estimate?.value);
   const split = fitShown && Number.isFinite(estimate.known_value) ? factsGrid([
     ["已揭示部分估价",estimateMoney(estimate.known_value)],["未知部分估价",estimateMoney(estimate.hidden_value)]
@@ -647,7 +1387,7 @@ function renderDiagnostics() {
   const estimationNotes = estimate ? `${factsGrid([
     ["估价先验",prior],["估计占格",num(estimate.cells)],["估计件数",num(estimate.items)],
     ["估价耗时",estimate.cached ? "复用相同线索的估价" : duration(estimate.build_seconds+estimate.search_seconds)]
-  ])}${split}${groups}<p class="muted">估价以数量和已知锚点拟合线索。情景范围反映先验与线索约束下的价格变动。</p>` : "";
+  ])}${split}${groups}<p class="muted">${estimate.method==="feasible_warehouse" ? (estimate.composition_fallback ? "参考件数和占格无法同时满足，此金额为一张仅按硬线索求出的示例仓总价。" : estimate.layout ? "金额为估价盘面内全部藏品单价之和。其他摆法也可能满足线索。" : "尚未取得完整摆法。") : "估价以数量和已知锚点拟合线索。情景范围反映先验与线索约束下的价格变动。"}</p>` : "";
   const proofNotes = proof ? `${factsGrid([
     ["摆放变量",num(result.placements)],["模型约束",num(result.constraints)],
     ["构建模型",duration(result.build_seconds)],["求解总耗时",duration(result.total_seconds)]
@@ -667,11 +1407,18 @@ function solverInput() {
   const archiveMatch = activeArchive && sourceKey(activeArchive.source)+"|"+activeArchive.source.match;
   return {title,catalog:catalog.map(({id,category,rarity,value,width,height,cells}) =>
     ({id,category,rarity,value,width,height,cells})),settings,complete,demo,videoMatch:archiveMatch || videoMatch,
-    frames:frames.map(({id,marks,clues})=>({id,
-      marks:marks.map(({row,col,rarity,category,width,height,item_id,cells})=>
-        ({row,col,rarity,category,width,height,item_id,cells})),
-      clues:clues.map(({id,kind,where,metric,sample_metric,value,targets,enabled,text})=>
-        ({id,kind,where,metric,sample_metric,value,targets,enabled,text:kind==="note" ? text : undefined}))
+    frames:frames.map(({id,time,phase,complete_board,marks,clues,yeSkill})=>({id,time,phase,complete_board,
+      yeSkill:yeSkill?.active ? {active:true,character:yeSkill.character,currentRound:yeSkill.currentRound,
+        rounds:(yeSkill.rounds || []).map(({skillRound,status,category,time})=>({skillRound,status,category,time}))} : undefined,
+      marks:marks.map(visibleMark).map(({row,col,rarity,category,width,height,item_id,cells,outline,excluded_categories})=>
+        ({row,col,rarity,category,width,height,item_id,cells,outline,excluded_categories})),
+      clues:clues.map(({id,kind,where,metric,sample_metric,maximum,value,targets,possible_anchors,excluded_anchors,same_category,source,selection,revealed,reveal_count,enabled,text})=>
+        ({id,kind,where,metric,sample_metric,maximum,value,targets,possible_anchors,excluded_anchors,same_category,selection,revealed,reveal_count,enabled,
+          source:source && (same_category || source.character==="叶瞬光") ?
+            {phase:source.phase,character:source.character,skillRound:source.skillRound,origin:source.origin,
+              association:source.association?.method==="opening_board" ? source.association : undefined} :
+            source?.origin==="manual_category_roster" ? {origin:source.origin} : undefined,
+          text:kind==="note" ? text : undefined}))
     }))};
 }
 
@@ -700,14 +1447,20 @@ async function recordSettlement() {
     settlement.time = frame?.time;
     const check = await api("verify-settlement",{replay:{...solverInput(),settlement}});
     if (!check.verified) throw Error("尚未核对完整的结算盘面。");
-  } else delete settlement.frame_id;
+  }
   if (record !== replay || generation !== epoch) return;
   replay.settlement = settlement;
+  resetInspection();
+  refreshInspection();
   if (activeArchive) {
     archiveDirty = true;
     try { await persistArchive(); }
     catch (error) {
-      if (replay === record && replay.settlement === settlement) replay.settlement = previous;
+      if (replay === record && replay.settlement === settlement) {
+        replay.settlement = previous;
+        resetInspection();
+        refreshInspection();
+      }
       throw error;
     }
   } else sessionClean = false;
@@ -764,6 +1517,7 @@ function optionList(list,current,empty) {
 }
 
 function openEditor(frame, index = -1, autoDraft = null) {
+  frame.marks=frame.marks.map(visibleMark);
   review = {frame,index,autoDraft,tab:frame.clues.length || frame.ability ? "clues" : "marks",
     markIndex:0,view:"picture",activeClue:null};
   $("confirm-frame").textContent = autoDraft ? "保留校对结果" : "确认定帧";
@@ -797,23 +1551,54 @@ function setReviewTargets(clue, positions) {
 }
 
 function markAt(marks,row,col) {
-  return marks.find(m=>m.row===row && m.col===col) || marks.find(m=>
-    row>=m.row && row<m.row+(m.height || 1) && col>=m.col && col<m.col+(m.width || 1));
+  return marks.find(m=>m.row===row && m.col===col) || marks.find(mark=>{
+    const dr=row-mark.row, dc=col-mark.col;
+    if (dr<0 || dc<0) return false;
+    const bound=mark.item_id && replay.catalog.find(item=>item.id===mark.item_id);
+    const cells=mark.cells || bound?.cells;
+    return cells ? cells.some(([y,x])=>dr===y && dc===x) :
+      dr<(mark.height||bound?.height||1) && dc<(mark.width||bound?.width||1);
+  });
 }
 
 function reviewMarks(includeCurrent=true) {
-  const previous=review.index<0 ? replay.frames.filter(f=>f.time<=+$("frame-time").value) :
-    replay.frames.slice(0,review.index);
-  return combineReviewMarks(previous,includeCurrent ? review.frame : undefined);
+  return combineReviewMarks(beforeReview(),includeCurrent ? review.frame : undefined);
+}
+
+function beforeReview() {
+  return review.index<0 ? replay.frames.filter(f=>f.time<=+$("frame-time").value) : replay.frames.slice(0,review.index);
+}
+function hasKnownFootprint(mark) {
+  return Boolean(mark.item_id || mark.cells?.length || (mark.width && mark.height));
+}
+
+function visibleMark(mark) {
+  if (mark.outline!=="dashed") return mark;
+  const {width,height,cells,...anchor}=mark;
+  return anchor;
+}
+
+function mergeVisibleMarks(prior,delta) {
+  const mark=visibleMark(delta);
+  const fields=Object.fromEntries(Object.entries(mark).filter(([,v])=>v!=="" && v!=null));
+  const combined={...prior,...fields};
+  if (mark.item_id && prior?.item_id && mark.item_id!==prior.item_id && !mark.identity_source)
+    delete combined.identity_source;
+  if (prior?.excluded_categories && mark.excluded_categories)
+    combined.excluded_categories=[...new Set([...prior.excluded_categories,...mark.excluded_categories])];
+  if (combined.outline==="dashed" && hasKnownFootprint(combined)) delete combined.outline;
+  return combined;
 }
 
 function combineReviewMarks(previous,frame) {
   const marks=new Map();
-  for (const mark of [...previous.flatMap(entry=>entry.marks),...(frame?.marks || [])]) {
-    if (!mark.row || !mark.col) continue;
-    const key=positionKey(mark);
-    const attributes=Object.fromEntries(Object.entries(mark).filter(([,v])=>v!=="" && v!=null));
-    marks.set(key,{...marks.get(key),...attributes});
+  for (const entry of frame ? [...previous,frame] : previous) {
+    if (entry.phase==="settlement" && entry.complete_board===true) marks.clear();
+    for (const raw of entry.marks || []) {
+      if (!raw.row || !raw.col) continue;
+      const key=positionKey(raw);
+      marks.set(key,mergeVisibleMarks(marks.get(key),raw));
+    }
   }
   return [...marks.values()];
 }
@@ -853,7 +1638,8 @@ function reviewDiagnostics(frame,marks=frame.marks || []) {
     }
     if (!targetKinds.has(clue.kind)) return issues;
     const targets=reviewTargets(clue);
-    if (!targets.length && !measured && !(clue.kind==="all" && Number(clue.value)===0 && clue.value!=="" && clue.value!=null)) {
+    if (!targets.length && !measured && clue.maximum==null && !Array.isArray(clue.possible_anchors) && !Array.isArray(clue.excluded_anchors) &&
+        !(clue.kind==="all" && Number(clue.value)===0 && clue.value!=="" && clue.value!=null)) {
       issues.push("待关联揭示位置");
     }
     if (measured && targets.length>1) issues.push("单件样本的目标超过一个");
@@ -965,7 +1751,7 @@ function renderReviewPicture() {
     }).join("")}
     ${(showMarks || abstract ? marks.filter(valid) : []).map(mark=>{
       const rarity=rarities.includes(mark.rarity) ? mark.rarity.toLowerCase() : "";
-      return `<span class="piece ${rarity} ${mark.width?"":"partial"}" style="${extent(mark)}">${abstract?categoryIcon(mark.category,true):""}</span>`;
+      return `<span class="piece ${rarity} ${hasKnownFootprint(mark)?"":"partial"}" style="${extent(mark)}">${abstract?categoryIcon(mark.category,true):""}</span>`;
     }).join("")}
     ${focal ? `<span class="editor-board-mask" style="${focal}" aria-hidden="true"></span>` : ""}
     ${showMarks ? highlight(flashes,"suggested")+highlight(flashCells,"suggested",false)+highlight(targets,"targeted") : ""}
@@ -1062,10 +1848,27 @@ function fitsPickerScope(item, scope, settings) {
   if (!Number.isInteger(row) || !Number.isInteger(col) || row<1 || col<1 ||
       row+item.height-1>settings.rows || col+item.width-1>settings.cols) return false;
   if (["rarity","category","width","height"].some(key=>scope[key] && scope[key]!==item[key])) return false;
+  if (scope.excluded_categories?.includes(item.category)) return false;
   if (scope.cells?.length && footprintKey(scope.cells)!==footprintKey(item.cells)) return false;
   const keys={ids:"id",categories:"category",rarities:"rarity",areas:"area",values:"value",widths:"width",heights:"height"};
   const exclusions=Object.entries(settings.exclude || {});
   return !exclusions.length || !exclusions.every(([key,values])=>values.includes(item[keys[key]]));
+}
+
+function occupiedByNeighbors(marks,catalog,settings) {
+  const occupied=new Set(marks.map(positionKey));
+  for (const mark of marks) {
+    let shapes=[];
+    if (mark.cells?.length) shapes=[mark.cells];
+    else if (mark.item_id) shapes=catalog.filter(item=>item.id===mark.item_id).map(item=>item.cells);
+    else if (mark.width && mark.height)
+      shapes=catalog.filter(item=>fitsPickerScope(item,mark,settings)).map(item=>item.cells);
+    // A known bounding box may contain holes. Only block cells filled by every remaining shape.
+    for (const [dy,dx] of shapes[0] || []) {
+      if (shapes.every(shape=>shape.some(([r,c])=>r===dy && c===dx))) occupied.add([mark.row+dy,mark.col+dx].join(","));
+    }
+  }
+  return occupied;
 }
 
 function pickerBinding(mark, earlier) {
@@ -1119,6 +1922,79 @@ async function matchPickerArt(state, mark, candidates, key) {
 const artCandidates=items=>items.filter(item=>item.icon && /^[A-Za-z0-9+/=]+$/.test(item.icon))
   .map(({id,icon,icon_key})=>({id,icon,icon_key}));
 
+function cancelCellArt() {
+  if (!cellArt) return;
+  clearTimeout(cellArt.timer);
+  cellArt.controller.abort();
+  cellArt=undefined;
+}
+
+function inspectedArtMark(frame) {
+  const layout=frame.boardLayout;
+  const {rows,cols}=replay.settings;
+  if (layout?.grid?.[0]!==rows || layout.grid[1]!==cols || layout.reference?.length!==2 ||
+      layout.region?.length!==4 || ![...layout.reference,...layout.region].every(Number.isFinite)) return;
+  const [x,y,w,h]=layout.region, [rw,rh]=layout.reference;
+  if (x<0 || y<0 || w<=0 || h<=0 || x+w>rw || y+h>rh) return;
+  const marks=compositeMarks(), mark=markAt(marks,...selectedCell);
+  if (!mark) return;
+  const identifiedHere=frame.clues.some(clue=>clue.enabled!==false && clue.revealed?.includes("identity") &&
+    reviewTargets(clue).some(([r,c])=>r===mark.row && c===mark.col));
+  if (frame.phase!=="settlement" && !identifiedHere) return;
+  const bound=mark.item_id && replay.catalog.find(item=>item.id===mark.item_id);
+  const cells=mark.cells || bound?.cells;
+  const width=mark.width || bound?.width || (cells?.length && Math.max(...cells.map(p=>p[1]))+1);
+  const height=mark.height || bound?.height || (cells?.length && Math.max(...cells.map(p=>p[0]))+1);
+  if (![mark.row,mark.col,width,height].every(n=>Number.isInteger(n) && n>=1) ||
+      mark.row+height-1>rows || mark.col+width-1>cols || (cells && cells.length!==width*height)) return;
+  if (marks.some(m=>m!==mark && m.row>=mark.row && m.row<mark.row+height &&
+      m.col>=mark.col && m.col<mark.col+width)) return;
+  const cropW=w*width/cols, cropH=h*height/rows;
+  if (Math.min(cropW,cropH)*Math.min(1,512/Math.max(cropW,cropH))<18) return;
+  return {...mark,width,height};
+}
+
+function inspectionArtScores(data,items) {
+  const frame=replay.frames[selected];
+  if (!selectedCell || !frame?.image || frame.ability || draftPreview || captureMode!=="image" || frame.image!==frameImage) {
+    cancelCellArt();
+    return;
+  }
+  const observed=markAt(compositeMarks(),...selectedCell);
+  if (observed?.item_id || observed?.art_match?.matches?.length) {
+    cancelCellArt();
+    return new Map((observed.art_match?.matches || []).map(match=>[match.id,match.score]));
+  }
+  if (cellArt?.frame===frame && cellArt.cell===selectedCell && cellArt.proven===data.proven &&
+      cellArt.unresolved===data.unresolved) return cellArt.scores;
+  const mark=inspectedArtMark(frame);
+  const pool=mark && [...data.proven,...data.unresolved].filter(item=>items.get(item.id)?.icon &&
+    (!mark.item_id || item.id===mark.item_id) && fitsPickerScope(item,mark,replay.settings));
+  if (!pool?.length || pool.length>500) {cancelCellArt();return;}
+  const key=JSON.stringify([selected,mark.row,mark.col,mark.width,mark.height,pool.map(item=>item.id).sort()]);
+  const binding={frame,cell:selectedCell,proven:data.proven,unresolved:data.unresolved};
+  if (cellArt?.key===key) {Object.assign(cellArt,binding);return cellArt.scores;}
+  cancelCellArt();
+  const state=cellArt={...binding,key,controller:new AbortController(),scores:cellArtCache.get(key)};
+  if (state.scores) return state.scores;
+  state.timer=setTimeout(async()=>{
+    try {
+      const candidates=artCandidates(pool.map(item=>items.get(item.id)));
+      if (!candidates.length) return;
+      const image=await cropItemArt(frame,mark);
+      if (state.controller.signal.aborted) return;
+      const result=await api("art-match",{image,candidates},state.controller.signal);
+      if (cellArt!==state || frame!==replay.frames[selected] || frame.image!==frameImage || draftPreview || jointMode) return;
+      state.scores=new Map(result.matches.map(match=>[match.id,match.score]));
+      if (cellArtCache.size>=36) cellArtCache.delete(cellArtCache.keys().next().value);
+      cellArtCache.set(key,state.scores);
+      renderCell();
+    } catch {
+      // Icon matching is advisory; all hard-constraint results stay visible.
+    }
+  },180);
+}
+
 async function observeFrameArt(frame, signal) {
   if (frame.ability || !frame.boardLayout || !frame.clues.some(clue=>clue.revealed?.includes("identity"))) return;
   const known=replay.catalog.map(catalogAttributes).filter(Boolean);
@@ -1144,7 +2020,8 @@ function renderMarkPicker(mark) {
   const panel=$("mark-picker");
   if (!panel || !mark) return;
   const earlier=reviewMarks(false).find(other=>positionKey(other)===positionKey(mark));
-  const merged=reviewMarks().find(other=>positionKey(other)===positionKey(mark)) || mark;
+  const marks=reviewMarks(), keyHere=positionKey(mark);
+  const merged=marks.find(other=>positionKey(other)===keyHere) || mark;
   const inherited=earlier?.item_id;
   $("mark-picker-binding").innerHTML=pickerBinding(mark,earlier);
   $("clear-mark-item").hidden=!mark.item_id;
@@ -1158,7 +2035,11 @@ function renderMarkPicker(mark) {
     if (!variants.has(key)) variants.set(key,new Set());
     variants.get(key).add(JSON.stringify([footprintKey(item.cells),item.value]));
   }
-  const within=catalog.filter(item=>(!inherited || inherited===item.id) && fitsPickerScope(item,merged,replay.settings));
+  const occupied=occupiedByNeighbors(marks.filter(other=>positionKey(other)!==keyHere),catalog,replay.settings);
+  const {allowed,excluded}=categoryRevealsAt(merged,[...beforeReview(),review.frame]);
+  const within=catalog.filter(item=>(!inherited || inherited===item.id) && fitsPickerScope(item,merged,replay.settings) &&
+    !excluded.has(item.category) && allowed.every(group=>group.includes(item.category)) &&
+    item.cells.every(([dy,dx])=>!occupied.has([merged.row+dy,merged.col+dx].join(","))));
   const visual=artCandidates(within);
   const available=!review.frame.ability && imageData(review.frame.image) &&
     Number.isInteger(merged.width) && Number.isInteger(merged.height) && visual.length>0 && visual.length<=500 &&
@@ -1198,7 +2079,9 @@ function renderMarkPicker(mark) {
     return itemCard(item,status,action);
   }).join("") : '<p class="muted">当前范围内没有图鉴藏品。可核对标记的品类、品质、轮廓或价值筛选。</p>';
   panel.querySelectorAll("[data-pick-item]").forEach(button=>button.onclick=()=>{
-    mark.item_id=possible[+button.dataset.pickItem].id;
+    const id=possible[+button.dataset.pickItem].id;
+    if (mark.item_id!==id) delete mark.identity_source;
+    mark.item_id=id;
     renderMarkPicker(mark);
     refreshEditorReviewStatus();
   });
@@ -1210,6 +2093,11 @@ function renderMarkPicker(mark) {
 
 function renderEditor() {
   const {frame,tab,markIndex}=review;
+  const occupied=frame.clues.find(entry=>entry.source?.origin==="settlement_grid");
+  $("board-occupied-choice").hidden=!Number.isInteger(frame.detectedOccupied);
+  $("board-occupied-use").checked=Boolean(occupied && occupied.enabled!==false);
+  if (Number.isInteger(frame.detectedOccupied))
+    $("board-occupied-label").textContent="采用结算棋盘总占格 "+num(occupied?.value ?? frame.detectedOccupied)+" 格";
   $("editor-clues-tab").textContent=frame.clues.length ? `线索事件 ${frame.clues.length}` : "线索事件";
   $("editor-marks-tab").textContent=`棋盘标记 ${frame.marks.length}`;
   $("editor-clues-tab").setAttribute("aria-pressed",String(tab==="clues"));
@@ -1251,6 +2139,7 @@ function renderEditor() {
   $("mark-editor").querySelectorAll("[data-key]").forEach(input => input.addEventListener("input",() => {
     const key = input.dataset.key;
     mark[key] = input.type === "number" ? input.value === "" ? undefined : +input.value : input.value;
+    if ((key==="width" || key==="height") && mark.width && mark.height && mark.outline==="dashed") delete mark.outline;
     if (key==="row" || key==="col") review.position=[mark.row,mark.col];
     renderReviewPicture();
     renderMarkPicker(mark);
@@ -1269,7 +2158,7 @@ function renderEditor() {
   };
   if (mark) {
     $("toggle-mark-picker").onclick=()=>{review.pickerOpen=!review.pickerOpen;renderEditor();};
-    $("clear-mark-item").onclick=()=>{delete mark.item_id;renderMarkPicker(mark);refreshEditorReviewStatus();};
+    $("clear-mark-item").onclick=()=>{delete mark.item_id;delete mark.identity_source;renderMarkPicker(mark);refreshEditorReviewStatus();};
     $("mark-picker-price").oninput=event=>{
       review.pickerPrice=event.target.value;
       review.pickerLimit=12;
@@ -1299,7 +2188,7 @@ function renderClueEditor() {
     const category=c.where?.categories?.[0], rarity=c.where?.rarities?.[0], area=c.where?.areas?.[0];
     const measured=c.kind==="extreme" && Boolean(c.sample_metric);
     const hasValue=measured || ["count","cells","value","average","all"].includes(c.kind);
-    const targets=targetKinds.has(c.kind);
+    const targets=targetKinds.has(c.kind) && c.maximum==null;
     const positions=reviewTargets(c);
     const taken=new Set(positions.map(String));
     const flashKeys=new Set(flashes.map(positionKey));
@@ -1327,13 +2216,17 @@ function renderClueEditor() {
         <label>品质<select data-key="rarity">${optionList(rarities,rarity,"不限")}</select></label>
         <label>占格数<input type="number" min="1" placeholder="不限" value="${esc(area)}" data-key="area"></label>`:""}
         ${hasValue?`<label>${measured ? (c.sample_metric==="value" ? "样本价值" : "样本占格数") : "线索读数"}<input placeholder="填入读数" inputmode="decimal" value="${esc(c.value)}" data-key="value"></label>`:""}
+        ${c.kind==="average" ? `<label>均价单位<select data-key="average-unit">${optionList({per_item:"每件",per_cell:"每格"},c.metric==="per_cell" ? "per_cell" : "per_item")}</select></label>` : ""}
         ${c.kind==="extreme"?`<label>极值指标<select data-key="metric">${optionList({area:"占格最多",rarity:"品质最高",value:"价值最高"},c.metric||"area")}</select></label>`:""}
+        ${c.kind==="extreme" && c.maximum!=null ? `<label>正文给定的最高值${c.metric==="rarity"
+          ? `<select data-key="maximum">${optionList(rarities,c.maximum)}</select>`
+          : `<input type="number" min="0" data-key="maximum" value="${esc(c.maximum)}">`}</label>` : ""}
         <label class="editor-wide">线索原文<input value="${esc(c.text)}" placeholder="原文或备注" data-key="text"></label>
       </div>
       ${targets?`<div class="clue-targets">
         <div class="actions"><button data-pick-target aria-pressed="${selecting}">${selecting?"正在棋盘选格":"在棋盘选格"}</button>
           ${c.kind==="all"?'<button data-count>按已揭示标记计数</button>':""}
-          ${picks || tag("尚未关联")}${identifications}</div>
+          ${picks || (Array.isArray(c.excluded_anchors) || Array.isArray(c.possible_anchors) ? clueDisplay(c) : tag("尚未关联"))}${identifications}</div>
         ${hints?`<div class="actions">${hints}</div>`:""}
         <details ${c.targetText!==undefined?"open":""}><summary>编辑坐标</summary>
           <input aria-label="目标坐标" data-key="targetText" placeholder="行,列; 行,列" value="${esc(c.targetText ?? positions.map(pair=>pair.join(",")).join("; "))}"></details>
@@ -1358,10 +2251,21 @@ function renderClueEditor() {
       if(field) {
         clue.where ||= {};
         if(v) clue.where[field]=[k==="area"?+v:v]; else delete clue.where[field];
+      } else if (k==="average-unit") {
+        if (v==="per_cell") clue.metric=v;
+        else delete clue.metric;
       } else clue[k]=k==="enabled"?input.checked:v;
       if (k==="kind") {
         delete clue.parse_status;
+        delete clue.possible_anchors;
+        delete clue.excluded_anchors;
+        delete clue.maximum;
+        delete clue.sample_metric;
+        delete clue.metric;
         if (targetKinds.has(clue.kind)) review.activeClue=index;
+        renderEditor();
+      } else if (k==="metric" && clue.maximum!=null) {
+        clue.maximum=v==="rarity" ? rarities[0] : "";
         renderEditor();
       } else if (k==="targetText") {
         review.activeClue=index;
@@ -1407,9 +2311,9 @@ function renderClueEditor() {
     };
     const count=div.querySelector("[data-count]");
     if(count) count.onclick=()=>{
-      const category=clue.where?.categories?.[0];
-      if(!category) return notify("请先选择品类。",true);
-      const applicable=reviewMarks().filter(m=>m.category===category &&
+      const categories=clue.where?.categories;
+      if(!categories?.length) return notify("请先选择品类。",true);
+      const applicable=reviewMarks().filter(m=>categories.includes(m.category) &&
         (!clue.where.rarities||clue.where.rarities.includes(m.rarity)) &&
         (!clue.where.areas||clue.where.areas.includes(m.width*m.height)));
       setReviewTargets(clue,applicable.map(m=>[m.row,m.col]));
@@ -1452,7 +2356,13 @@ function normalizeFrame(frame) {
       if (c.kind === "extreme") {
         c.metric ||= "area";
         if (measured && c.targets?.length>1) throw Error("单件极值样本最多关联一个位置。");
-        if (!measured && !c.targets?.length) throw Error("采用极值线索前，请关联其揭示目标；目标未确认时可以先取消采用。");
+        if (c.maximum!=null && c.metric==="rarity" && !rarities.includes(c.maximum)) throw Error("请核对正文中的最高品质。");
+        if (c.maximum!=null && c.metric!=="rarity") {
+          if (!/^\d+$/.test(String(c.maximum))) throw Error("请填写有效的最高值。");
+          c.maximum=Number(c.maximum);
+        }
+        if (!measured && c.maximum==null && !c.targets?.length && !c.revealed?.length)
+          throw Error("请核对极值读数或其揭示的物品位置。");
       }
     }
   }
@@ -1461,7 +2371,7 @@ function normalizeFrame(frame) {
 function frameFromScan(output,image,time) {
   const matches=output.marks.map(m=>({...m}));
   const clues=output.clues.map(c=>({...c,enabled:c.enabled ?? (["note","average","count","value","cells"].includes(c.kind) ||
-    c.kind==="extreme" && Boolean(c.sample_metric))}));
+    c.kind==="extreme" && (Boolean(c.sample_metric) || c.maximum!=null))}));
   const label=output.ability?.name ? "角色能力："+output.ability.name :
     clues.length ? (sourceLabels[output.phase] || "线索")+"："+clueTitle(clues[0]) :
     phaseNames[output.phase] || "定帧 "+(replay.frames.length+1);
@@ -1481,9 +2391,9 @@ function clearAutoFrames() {
 }
 
 function clueKeys(frame) {
-  return (frame.clues || []).map(({kind,where,value,metric,sample_metric,targets,text,revealed,reveal_count})=>JSON.stringify([
+  return (frame.clues || []).map(({kind,where,value,metric,sample_metric,maximum,targets,text,revealed,reveal_count})=>JSON.stringify([
     kind,Object.entries(where || {}).sort(([a],[b])=>a.localeCompare(b)),
-    value == null ? null : String(value),metric || "",sample_metric || "",targets || [],revealed || [],reveal_count || 0,
+    value == null ? null : String(value),metric || "",sample_metric || "",maximum ?? null,targets || [],revealed || [],reveal_count || 0,
     kind==="note" ? (text || "").replace(/\s+/g,"") : ""
   ])).sort();
 }
@@ -1733,7 +2643,7 @@ function validateItems(items) {
     if(!/^\d+$/.test(price)||+price>1e10||!category||!rarities.includes(item.rarity)) throw Error("请检查 "+id+" 的价格、品类和品质");
     const cells=readShape(item.shape ?? shapeText(item));
     seen.add(id);
-    return {id,category,rarity:item.rarity,value:+price,cells,glyph:item.glyph,icon:item.icon,icon_key:item.icon_key};
+    return {id,name:item.name,category,rarity:item.rarity,value:+price,cells,glyph:item.glyph,icon:item.icon,icon_key:item.icon_key};
   });
 }
 
@@ -2057,10 +2967,11 @@ async function renderLibrary() {
       ${tag(rows.length+" 局")}</div>${rows.sort((a,b)=>a.source.match-b.source.match).map(row=>`
         <div class="library-row"><div><h3>第 ${row.source.match} 局</h3>
         ${tagList([tag(row.confirmed+" 个已确认",row.confirmed ? "proof-ok" : ""),
+          Number.isFinite(row.settlement_value) ? tag("盲盒价值 "+num(row.settlement_value)) : "",
           row.candidates ? tag(row.candidates+" 个归档候选","proof-wait") : "",
           activeArchive?.id===row.id ? tag("当前回放") : ""])}</div>
         <button class="primary" data-library-id="${esc(row.id)}" aria-label="回看 ${esc(row.title)}">回看</button></div>`).join("")}</section>`
-    ).join("") || '<p class="muted">对局库为空。导入视频并完成「自动选择定帧」后，对局会出现在这里。</p>';
+    ).join("") || '<p class="muted">对局库为空。实时采集确认结算或录屏完成自动选帧后，可以在这里回看。</p>';
     list.querySelectorAll("[data-library-id]").forEach(button=>button.onclick=async()=>{
       if (openingArchive) return;
       openingArchive=true;
@@ -2188,6 +3099,32 @@ file("catalog-file",async files=>{
 $("video").addEventListener("timeupdate",()=>{if(document.activeElement!==$("seek-time"))$("seek-time").value=$("video").currentTime.toFixed(2);});
 $("video").addEventListener("error",()=>{if(videoUrl)notify("浏览器无法解码该视频。可使用常见的 H.264 MP4 或 WebM，也可导入截图。",true);});
 bind("show-video",()=>setScreen("video"));
+async function listLiveWindows() {
+  const select = $("live-window"), selectedId = select.value;
+  const windows = await api("windows");
+  select.replaceChildren(new Option("选择游戏窗口", ""));
+  for (const row of windows) select.add(new Option(row.title, String(row.id)));
+  const preferred = FramePicker.preferredGameWindow(windows,selectedId);
+  select.value = preferred ? String(preferred.id) : "";
+}
+bind("live-mode",async()=>{
+  const controls = $("live-controls");
+  controls.hidden = !controls.hidden;
+  if (!controls.hidden) {
+    const prior=replay.settings.valuation_prior;
+      $("live-prior").value = ["rich","rich_item","rich_split","rich_layout"].includes(prior) ? prior : "catalog";
+    await listLiveWindows();
+  }
+});
+bind("live-refresh",listLiveWindows);
+bind("live-start",async()=>{
+  if (!$("live-window").value) throw Error("请选择游戏窗口");
+  const {catalog, complete} = replay;
+  const settings = {...replay.settings, valuation_prior:$("live-prior").value};
+  await api("live",{window:Number($("live-window").value),character:$("live-character").value,profile,templates,replay:{catalog,settings,complete,frames:[]}});
+  showPage("live");
+  notify("实时小窗已启动，请切回游戏。");
+});
 bind("prev-frame",()=>mediaSeek($("video").currentTime-0.1));
 bind("next-frame",()=>mediaSeek($("video").currentTime+0.1));
 bind("jump",()=>mediaSeek($("seek-time").value));
@@ -2253,6 +3190,7 @@ bind("delete-frame",async()=>{
   if(review.index<0||!confirm("移除这个定帧及它记录的线索？"))return;
   const index=review.index;
   replay.frames.splice(index,1);
+  for (const later of replay.frames.slice(index)) delete later.analysisChanged;
   review=undefined;$("editor").hidden=true;
   invalidate(index);chooseFrame(Math.min(index,replay.frames.length-1));
   renderAutoFrames();
@@ -2283,6 +3221,7 @@ bind("confirm-frame",async()=>{
   replay.frames.sort((a,b)=>a.time-b.time);
   review=undefined;$("editor").hidden=true;
   const newIndex=replay.frames.indexOf(frame);
+  for (const later of replay.frames.slice(oldIndex>=0 ? Math.min(oldIndex,newIndex) : newIndex)) delete later.analysisChanged;
   invalidate(oldIndex>=0 ? Math.min(oldIndex,newIndex) : newIndex);
   chooseFrame(newIndex);
   renderAutoFrames();
@@ -2308,13 +3247,30 @@ bind("editor-mark-overlay",()=>{review.showMarks=review.showMarks===false;render
 bind("editor-clues-tab",()=>{review.tab="clues";renderEditor();});
 bind("editor-marks-tab",()=>{review.tab="marks";renderEditor();});
 $("frame-time").addEventListener("change",()=>{if (review) renderReviewPicture();});
-bind("solve-all",()=>solveIndices(replay.frames.length?replay.frames.map((_,i)=>i):[-1]));
+bind("solve-all",()=>solveIndices(timelineIndices().length ? timelineIndices() : [replay.frames.length ? 0 : -1]));
 bind("solve-one",()=>solveIndices([selected]));
 bind("settlement-save",recordSettlement);
 $("solve-proof").onchange=()=>{$("proof-budget").hidden = !$("solve-proof").checked;};
 $("chart-mode").onchange=renderTimeline;
-bind("verify-cell",()=>queryCell(true));
+bind("verify-cell",()=>{
+  cellSeconds=Math.min(20,Math.max(cellSeconds,budget())*2);
+  return queryCell(true);
+});
+$("inspect-single").onclick=()=>{if(jointMode) setInspectionMode(false);};
+$("inspect-joint").onclick=()=>{if(!jointMode) setInspectionMode(true);};
 $("board-mode").onchange=renderBoard;
+bind("hidden-grade-check", async () => {
+  const frame = selected, generation = epoch, current = replay;
+  const grade = $("hidden-grade").value;
+  const result = await api("hidden-grade", {replay:solverInput(),index:frame,grade,seconds:4});
+  if (frame !== selected || current !== replay || generation !== epoch || grade !== $("hidden-grade").value) return;
+  function verdict(row) {
+    if (row.layout) return `可行（整仓 ${num(row.value)}）`;
+    return row.status === "INFEASIBLE" ? "已证明不可行" : "限时内未判定";
+  }
+  $("hidden-grade-result").textContent = `未定位区有 ${grade} 级：${verdict(result.present)}。没有 ${grade} 级：${verdict(result.absent)}。`;
+});
+$("hidden-grade").onchange = () => { $("hidden-grade-result").textContent = ""; };
 bind("refresh-windows",async()=>{
   const windows=await api("windows");
   $("windows").innerHTML=optionList(Object.fromEntries(windows.map(w=>[w.id,w.title])),"","选择窗口");
@@ -2422,7 +3378,11 @@ for(const id of ["catalog-category","catalog-rarity","catalog-query"]) {
 $("catalog-category").innerHTML=optionList(categories,"","全部品类");
 $("catalog-rarity").innerHTML=optionList(rarities,"","全部品质");
 bind("apply-catalog",()=>{replaceCatalog(validateItems(catalogDraft));notify("图鉴修改已应用。");});
-$("catalog-complete").onchange=()=>{replay.complete=$("catalog-complete").checked;};
+$("catalog-complete").onchange=()=>{
+  replay.complete=$("catalog-complete").checked;
+  if (activeArchive) archiveDirty=true;
+  sessionClean=false;
+};
 bind("upload-calibration",()=>$("cal-file").click());
 bind("calibrate-frame",async()=>openCalibration(await currentImage(true),"frame"));
 bind("use-replay-image",async()=>openCalibration(await currentImage(true),"frame"));
@@ -2456,6 +3416,9 @@ bind("apply-rules",()=>{
   }
   replay.settings = {...replay.settings,rows,cols,min_items,prefix:$("rule-prefix").checked,exclude,
     valuation_prior:$("rule-valuation-prior").value};
+  const inside=([r,c])=>r<=rows && c<=cols;
+  if (selectedCell && !inside(selectedCell)) selectedCell=undefined;
+  jointCells=jointCells.filter(inside);
   invalidate();
   notify("已应用求解规则。");
 });
@@ -2474,12 +3437,17 @@ document.fonts.ready.then(()=>{if(activePage==="replay")drawChart();});
 
 const startup = (async function start() {
   try {
+    if (liveOnly) return;
     const [config,saved,matchingTerms]=await Promise.all([api("config"),api("session"),api("clue-templates")]);
     factoryProfile=config;
     factoryClueTerms=matchingTerms;
     profile=saved?.profile||structuredClone(config);
     templates=saved?.templates||{};
     $("pages").value=profile.capture.pages;
+    const requestedArchive=new URLSearchParams(location.search).get("archive");
+    if (/^[0-9a-f]{24}$/.test(requestedArchive || "")) {
+      if (await openArchived(requestedArchive)) return;
+    }
     if(saved?.replay) {
       if (saved.libraryId) {
         try { if (await openArchived(saved.libraryId,{navigate:false})) return; }

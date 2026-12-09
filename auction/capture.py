@@ -22,6 +22,8 @@ RELATIVE_MOVE = 0x0001
 MOUSE_MOVE = RELATIVE_MOVE | 0x4000 | 0x8000  # virtual desktop, absolute
 LEFT_DOWN = 0x0002
 LEFT_UP = 0x0004
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+DWMWA_CLOAKED = 14
 
 
 class CursorMismatch(ValueError):
@@ -37,6 +39,16 @@ def win32():
         getattr(api, name).argtypes = [wintypes.HWND]
     api.GetClientRect.argtypes = [wintypes.HWND, ct.POINTER(wintypes.RECT)]
     api.ClientToScreen.argtypes = [wintypes.HWND, ct.POINTER(wintypes.POINT)]
+    api.GetTopWindow.argtypes = [wintypes.HWND]
+    api.GetTopWindow.restype = wintypes.HWND
+    api.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    api.GetWindow.restype = wintypes.HWND
+    api.GetWindowRect.argtypes = [wintypes.HWND, ct.POINTER(wintypes.RECT)]
+    api.monitor_callback = ct.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.HDC,
+                                          ct.POINTER(wintypes.RECT), wintypes.LPARAM)
+    api.EnumDisplayMonitors.argtypes = [wintypes.HDC, ct.POINTER(wintypes.RECT), api.monitor_callback, wintypes.LPARAM]
+    api.dwm_attribute = ct.WinDLL("dwmapi").DwmGetWindowAttribute
+    api.dwm_attribute.argtypes = [wintypes.HWND, wintypes.DWORD, ct.c_void_p, wintypes.DWORD]
     api.GetWindowTextLengthW.argtypes = [wintypes.HWND]
     api.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ct.c_int]
     api.GetCursorPos.argtypes = [ct.POINTER(wintypes.POINT)]
@@ -98,6 +110,90 @@ def capture(api, hwnd):
     if api.GetForegroundWindow() != hwnd:
         raise ValueError("选中的窗口不在前台，请在倒计时内切换到对应窗口")
     return ImageGrab.grab(bbox=client_bounds(api, hwnd), all_screens=True).convert("RGB")
+
+
+def _screen_covers(api, bounds):
+    left, top, right, bottom = bounds
+    monitors = []
+
+    @api.monitor_callback
+    def collect(_monitor, _dc, rect, _data):
+        r = rect.contents
+        l, t, e, b = max(left, r.left), max(top, r.top), min(right, r.right), min(bottom, r.bottom)
+        if l < e and t < b:
+            monitors.append((l, t, e, b))
+        return True
+
+    if not api.EnumDisplayMonitors(None, ct.byref(wintypes.RECT(*bounds)), collect, 0):
+        return False
+    # A virtual desktop's bounding box can include gaps between physical displays.
+    edges = sorted({left, right, *(x for l, _, r, _ in monitors for x in (l, r))})
+    for x1, x2 in zip(edges, edges[1:]):
+        y = top
+        for y1, y2 in sorted((t, b) for l, t, r, b in monitors if l <= x1 and x2 <= r):
+            if y1 > y:
+                return False
+            y = max(y, y2)
+        if y < bottom:
+            return False
+    return True
+
+
+def unobstructed_bounds(api, hwnd):
+    """Client pixels on a real screen, with no visible top-level window above them."""
+    try:
+        bounds = client_bounds(api, hwnd)
+    except ValueError:
+        return None
+    if not _screen_covers(api, bounds):
+        return None
+    left, top, right, bottom = bounds
+    seen = set()
+    current = api.GetTopWindow(None)
+    while current and current not in seen:
+        seen.add(current)
+        if current == hwnd:
+            cloaked = wintypes.DWORD()
+            hr = api.dwm_attribute(hwnd, DWMWA_CLOAKED, ct.byref(cloaked), ct.sizeof(cloaked))
+            return bounds if hr == 0 and not cloaked.value else None
+        if api.IsWindowVisible(current) and not api.IsIconic(current):
+            rect = wintypes.RECT()
+            # DWM's frame excludes invisible resize handles between snapped windows.
+            if api.dwm_attribute(current, DWMWA_EXTENDED_FRAME_BOUNDS, ct.byref(rect), ct.sizeof(rect)) != 0:
+                if not api.GetWindowRect(current, ct.byref(rect)):
+                    return None
+            if left < rect.right and rect.left < right and top < rect.bottom and rect.top < bottom:
+                cloaked = wintypes.DWORD()
+                if api.dwm_attribute(current, DWMWA_CLOAKED, ct.byref(cloaked), ct.sizeof(cloaked)) != 0 or not cloaked.value:
+                    return None
+        current = api.GetWindow(current, 2)  # GW_HWNDNEXT
+    return None
+
+
+def capture_live(api, hwnd):
+    """Capture without changing focus. Reject an occluded or moving background client."""
+    if api.IsIconic(hwnd):
+        return None
+    if api.GetForegroundWindow() == hwnd:
+        try:
+            image = capture(api, hwnd)
+        except (OSError, MemoryError):
+            # Windows can lose a single desktop grab even with the game
+            # foreground. Let the live sampler try again on its next tick.
+            return None
+        except ValueError:
+            if api.GetForegroundWindow() == hwnd and not api.IsIconic(hwnd):
+                raise
+            return None
+        return image if api.GetForegroundWindow() == hwnd and not api.IsIconic(hwnd) else None
+    before = unobstructed_bounds(api, hwnd)
+    if before is None:
+        return None
+    try:
+        image = ImageGrab.grab(bbox=before, all_screens=True).convert("RGB")
+    except (OSError, MemoryError):
+        return None
+    return image if unobstructed_bounds(api, hwnd) == before else None
 
 
 def await_window(hwnd, delay):

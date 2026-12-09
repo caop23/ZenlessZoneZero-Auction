@@ -8,12 +8,15 @@
   <script src="/calibration.js" defer></script>
   <script src="/frame-picker.js" defer></script>
   <script src="/app.js" defer></script>
+  <script src="/board-source.js" defer></script>
+  <script src="/live-follow.js" defer></script>
 </head>
 <body>
 <header class="topbar">
   <div class="brand"><span class="brand-icon" aria-hidden="true"><b></b><b></b><b></b><b></b></span><span>拍卖回放实验台</span></div>
   <nav aria-label="工具面板">
     <button class="nav active" data-page="replay">对局回放</button>
+    <button class="nav" data-page="live">实时棋盘</button>
     <button class="nav" data-page="library">对局库</button>
     <button class="nav" data-page="catalog">藏品图鉴</button>
     <button class="nav" data-page="setup">识别配置</button>
@@ -22,11 +25,43 @@
   <div class="top-actions"><button id="load-demo">载入演示</button><button id="save">保存本机</button><button id="export">导出回放</button></div>
 </header>
 <main>
+  <section id="live-page" hidden>
+    <iframe id="live-view" title="实时棋盘与候选物品"></iframe>
+  </section>
   <section id="replay-page">
+    <div id="live-feed-head" hidden>
+      <div><h1>实时棋盘</h1><p id="live-feed-status" role="status">正在连接采集进程…</p>
+        <p id="live-capture-status" hidden></p><p id="live-card-reading" role="status" hidden></p></div>
+      <div class="actions"><button id="live-return-latest" class="primary" hidden>回到最新线索</button>
+        <a id="live-to-workspace" href="/?workspace=1">返回工作台</a></div>
+    </div>
     <div class="intro">
       <div><h1 id="round-title">新对局</h1><p id="round-subtitle">导入录屏并选择关键帧，校对棋盘标记和线索。</p></div>
-      <div class="actions"><button id="new-round">新建对局</button><button id="import-replay">导入回放</button><button id="import-video" class="primary">导入视频</button></div>
+      <div class="actions"><button id="new-round">新建对局</button><button id="import-replay">导入回放</button><button id="import-video">导入视频</button><button id="live-mode" class="primary">实时估价</button></div>
     </div>
+    <div id="live-controls" class="panel" hidden>
+      <div class="panel-head"><h2>实时估价</h2><div class="actions">
+        <label>游戏窗口 <select id="live-window"></select></label>
+        <label>本局角色 <select id="live-character"><option value="auto">自动识别</option><option value="ye_shunguang">叶瞬光</option></select></label>
+        <label>估价依据 <select id="live-prior"><option value="catalog">图鉴等权</option><option value="rich">富豪场实录</option><option value="rich_layout">富豪场 · 可行整仓估价</option><option value="rich_split">富豪场 · 整仓分项估价</option><option value="rich_item">富豪场 · 逐件校准（实验）</option></select></label>
+        <button id="live-refresh">刷新窗口</button><button id="live-start" class="primary">开始本局</button><button id="read-live-board">打开最近采集的棋盘</button>
+      </div></div>
+      <div class="panel-foot">开始本局后网页自动跟随采集。点棋格查看候选，新线索会更新已选位置。结算时在小窗核对盲盒价值并确认入库。</div>
+    </div>
+    <section id="ye-panel" class="panel" hidden aria-labelledby="ye-title">
+      <div class="panel-head"><h2 id="ye-title">叶瞬光 · 品类揭示</h2>
+        <button id="ye-confirm-role" type="button" hidden>我使用叶瞬光</button>
+        <button id="ye-edit" type="button" aria-expanded="false" aria-controls="ye-form" hidden>补录品类</button>
+      </div>
+      <ol id="ye-rounds" aria-label="各回合技能记录"></ol>
+      <form id="ye-form" hidden>
+        <label>技能回合 <select id="ye-round"></select></label>
+        <label>游戏告知的品类 <select id="ye-category" required></select></label>
+        <label id="ye-advance-wrap" hidden><input type="checkbox" id="ye-advance"> <span></span></label>
+        <button id="ye-submit" class="primary" type="submit" disabled>保存补录</button>
+      </form>
+      <p id="ye-message" role="status" hidden></p>
+    </section>
     <div class="summary" aria-label="估值摘要">
       <article class="reference-summary"><span>参考估价</span><strong id="estimate">—</strong><small id="estimate-hint">等待计算</small></article>
       <article><span>硬下界</span><strong id="lower">—</strong><small id="lower-hint">等待计算</small></article>
@@ -35,7 +70,7 @@
     </div>
     <div class="top-grid">
       <section class="panel source">
-        <div class="panel-head"><h2 id="source-title">原始画面</h2><div class="actions"><button id="import-frame">导入截图</button><button id="show-video" hidden>切回视频</button><button id="calibrate-frame">标定当前画面</button><button id="capture-frame">识别当前帧</button></div></div>
+        <div class="panel-head"><h2 id="source-title">原始画面</h2><div class="actions"><button id="import-frame">导入截图</button><button id="show-video" hidden>切回视频</button><button id="calibrate-frame">标定当前画面</button><button id="capture-frame">识别当前帧</button><button id="read-board-items">读取物品轮廓</button></div></div>
         <div id="source-caption" class="source-caption" hidden></div>
         <div id="screen" class="screen">
           <video id="video" controls preload="metadata" hidden></video>
@@ -47,6 +82,12 @@
           <label>跳到 <input id="seek-time" type="number" min="0" step="0.01" value="0"> 秒</label><button id="jump">跳转</button>
         </div>
         <div id="source-footer" class="panel-foot"><span id="source-note">视频在本机浏览器解码。</span><div class="actions"><button id="auto-pick-frames" hidden>自动选择定帧</button><button id="manual-frame">手动添加定帧</button></div></div>
+        <details id="event-evidence" class="diagnostics" hidden>
+          <summary>买卡与角色技能前后画面</summary>
+          <div class="actions"><label>事件 <select id="evidence-event"></select></label><button id="evidence-reload" type="button" hidden>重新读取</button></div>
+          <p id="evidence-status" class="muted" role="status"></p>
+          <div id="evidence-samples"></div>
+        </details>
       </section>
       <section class="panel history">
         <div class="panel-head"><h2>线索时间轴</h2><button id="solve-all" class="primary">计算全部</button></div>
@@ -58,6 +99,7 @@
           <select id="chart-mode" aria-label="时间轴图表"><option value="reference">参考估价</option><option value="proof">硬上下界</option></select>
         </div>
         <ol id="timeline" class="timeline"></ol>
+        <details id="observation-history" hidden><summary>复核画面</summary><div class="actions"></div></details>
         <div class="panel-foot">
           <div class="actions"><label><input id="solve-proof" type="checkbox"> 计算硬上下界</label>
           <label id="proof-budget" hidden>每端 <input id="budget" type="number" value="2" min="0.05" max="20" step="0.25"> 秒</label></div>
@@ -80,6 +122,7 @@
       <div class="panel-head"><h2>校对定帧</h2><div class="actions"><button id="delete-frame" hidden>移除定帧</button><button id="cancel-frame">取消</button><button id="confirm-frame" class="primary">确认定帧</button></div></div>
       <div class="editor-meta"><label>定帧名称 <input id="frame-label" placeholder="例如 第 1 回合 · 公共线索"></label><label>时间（秒）<input id="frame-time" type="number" min="0" step="0.01"></label><span id="editor-note"></span></div>
       <div id="editor-review-status" class="editor-review-status" aria-live="polite"></div>
+      <label id="board-occupied-choice" class="editor-meta" hidden><input id="board-occupied-use" type="checkbox"><span id="board-occupied-label"></span></label>
       <div class="editor-cols">
         <section class="editor-evidence" aria-label="画面证据">
           <div class="subhead editor-evidence-tools"><h3>画面证据</h3><div class="actions"><button id="editor-picture" aria-pressed="true">原图</button><button id="editor-zoom" aria-pressed="false">棋盘放大</button><button id="editor-bright" aria-pressed="false" hidden>闪烁亮相</button><button id="editor-dim" aria-pressed="false" hidden>闪烁暗相</button><button id="editor-mark-overlay" aria-pressed="true">显示标记</button></div></div>
@@ -99,13 +142,35 @@
     <div class="analysis-grid">
       <section class="panel board-panel">
         <div class="panel-head"><h2>盲盒状态</h2><select id="board-mode" aria-label="棋盘显示方式">
-          <option value="observed">已揭示</option><option value="lower">最低可行盘面</option><option value="upper">最高可行盘面</option>
+          <option value="observed">已揭示</option><option value="estimate">估价盘面</option><option value="lower">最低可行盘面</option><option value="upper">最高可行盘面</option>
         </select></div>
+        <figure id="settlement-board" hidden>
+          <figcaption></figcaption>
+          <canvas aria-label="结算原图中的整仓物品分布"></canvas>
+        </figure>
         <div id="board" class="board" aria-label="盲盒格子"></div>
         <div class="panel-foot board-foot"><span id="board-note">点击格子，查看该位置的候选藏品。</span><div><span class="rarity c">C</span><span class="rarity b">B</span><span class="rarity a">A</span><span class="rarity s">S</span><span class="rarity z">Z</span></div></div>
+        <details><summary>核验未定位区的品质</summary>
+          <label>品质 <select id="hidden-grade"><option>S</option><option>Z</option><option>A</option><option>B</option><option>C</option></select></label>
+          <button id="hidden-grade-check" type="button">检验有无两种摆法</button>
+          <p id="hidden-grade-result" aria-live="polite"></p>
+        </details>
+        <details id="category-roster" hidden>
+          <summary>核对全揭品类 <small id="roster-status"></small></summary>
+          <label>已全部揭示的品类 <select id="roster-category"></select></label>
+          <p id="roster-hint" class="muted"></p>
+          <div id="roster-anchors"></div>
+          <button id="roster-confirm" type="button" class="primary" disabled>确认全部位置</button>
+        </details>
       </section>
       <section class="panel inspection">
-        <div class="panel-head"><h2>位置分析</h2><div class="actions"><span id="cell-label" class="tag">未选择</span><button id="verify-cell" hidden>验证整盘可行性</button></div></div>
+        <div class="panel-head"><h2>藏品分析</h2><div class="inspection-modes" aria-label="查看方式">
+          <button id="inspect-single" aria-pressed="true">单件候选</button><button id="inspect-joint" aria-pressed="false">组合推演</button>
+        </div></div>
+        <div class="inspection-tools"><span id="cell-label">未选位置</span><button id="verify-cell" hidden>延长验证</button></div>
+        <div id="related-positions" hidden></div>
+        <div id="joint-selection" hidden></div>
+        <p id="inspection-scope" class="muted" hidden></p>
         <div id="cell-result" class="cell-result" aria-live="polite"><p class="muted">点击棋盘格子，查看该位置的候选藏品。</p></div>
       </section>
     </div>
@@ -125,7 +190,7 @@
     </section>
   </section>
   <section id="library-page" hidden>
-    <div class="intro"><div><h1>对局库</h1><p>按录屏查看已归档的对局。</p></div></div>
+    <div class="intro"><div><h1>对局库</h1><p>查看实时采集和录屏归档的对局。</p></div></div>
     <div id="library-list" class="library-list" aria-live="polite"></div>
   </section>
   <section id="catalog-page" hidden>
@@ -186,7 +251,7 @@
       <section class="panel">
         <div class="panel-head"><h2>求解规则</h2><button id="apply-rules">应用求解规则</button></div>
         <div class="cal-form"><label>行数<input type="number" id="rule-rows" min="1"></label><label>列数<input type="number" id="rule-cols" min="1"></label><label>最少件数<input type="number" id="rule-min" min="0"></label><label><input type="checkbox" id="rule-prefix"> 连续填充</label></div>
-        <div class="cal-form"><label>估价先验 <select id="rule-valuation-prior"><option value="auto">自动识别已知对局</option><option value="rich">富豪场实录</option><option value="catalog">图鉴等权</option></select></label></div>
+        <div class="cal-form"><label>估价先验 <select id="rule-valuation-prior"><option value="auto">自动识别已知对局</option><option value="rich">富豪场实录</option><option value="rich_layout">富豪场 · 可行整仓估价</option><option value="rich_split">富豪场 · 整仓分项估价</option><option value="rich_item">富豪场 · 逐件校准（实验）</option><option value="catalog">图鉴等权</option></select></label></div>
         <details class="cal-preview-output"><summary>开局排除条件</summary><div id="rule-exclusions" class="cal-form"></div><p class="muted">同一栏用逗号分隔，填了多栏时同时满足才剔除。</p></details>
         <div class="panel-head"><h2>品类图标模板</h2><button id="reset-glyphs">清空模板</button></div><div id="glyph-info" class="capture-controls"></div>
       </section>
@@ -214,6 +279,7 @@
   </section>
 </main>
 <div id="notice" role="status" aria-live="polite" hidden></div>
+<dialog id="evidence-picture"><form method="dialog"><span></span><button autofocus>关闭</button></form><img alt="事件留存原图"></dialog>
 <input id="video-file" type="file" accept="video/*" hidden>
 <input id="frame-file" type="file" accept="image/*" hidden>
 <input id="cal-file" type="file" accept="image/*" hidden>

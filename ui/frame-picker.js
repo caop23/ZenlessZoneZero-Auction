@@ -503,7 +503,174 @@ const FramePicker = (() => {
     }
   }
 
-  return {CandidateTracker,inspectPixels,pick,step,sampleWidth,sampleHeight,
+  // Old live archives predate analysisChanged and contain repeated OCR reads.
+  // Compare their accepted facts in order, never their screenshot, time or estimate.
+  function analysisIndices(frames, live) {
+    if (!live) return frames.map((_,i)=>i);
+    const visible=[];
+    if (frames.every(f=>typeof f.analysisChanged==="boolean" || f.phase==="settlement")) {
+      frames.forEach((f,i)=>{if (f.analysisChanged || f.phase==="settlement") visible.push(i);});
+      return visible;
+    }
+    const seen=new Set();
+    const normalized=value=>Array.isArray(value) ? value.map(x=>JSON.stringify(x)).sort() : value;
+    for (const [i,frame] of frames.entries()) {
+      const count=seen.size;
+      for (const mark of frame.marks || []) {
+        if (!mark.row || !mark.col) continue;
+        const pos=[mark.row,mark.col];
+        seen.add(JSON.stringify(pos));
+        for (const key of ["rarity","category","item_id","width","height","cells"]) {
+          if (mark.outline==="dashed" && ["width","height","cells"].includes(key)) continue;
+          if (mark[key]!=null && mark[key]!=="" && (!Array.isArray(mark[key]) || mark[key].length))
+            seen.add(JSON.stringify([pos,key,normalized(mark[key])]));
+        }
+        for (const name of mark.excluded_categories || []) seen.add(JSON.stringify([pos,"exclude",name]));
+      }
+      for (const clue of frame.clues || []) {
+        if (clue.enabled===false || clue.kind==="note" || clue.parse_status==="unparsed") continue;
+        const groups=Object.entries(clue.where || {}).filter(([,v])=>v?.length)
+          .sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>[k,normalized(v)]);
+        if (clue.excluded_anchors && groups.length===1 && groups[0][0]==="categories") {
+          for (const pos of clue.excluded_anchors) for (const name of clue.where.categories)
+            seen.add(JSON.stringify([pos,"exclude",name]));
+        }
+        if (clue.excluded_anchors && groups.length===1 && groups[0][0]==="rarities") {
+          for (const pos of clue.excluded_anchors) for (const grade of clue.where.rarities)
+            seen.add(JSON.stringify([pos,"exclude_grade",grade]));
+        }
+        const targets=normalized(clue.targets || []);
+        if (clue.kind==="reveal" && !targets.length && !Array.isArray(clue.possible_anchors)) continue;
+        if (clue.kind==="extreme" && !targets.length && !clue.sample_metric && clue.maximum==null && !groups.length) continue;
+        if (clue.kind==="all" && !targets.length && clue.value==null) continue;
+        const turn=clue.same_category && clue.source?.character==="叶瞬光" ? clue.source.skillRound : null;
+        seen.add(JSON.stringify(["clue",clue.kind,groups,clue.metric,clue.sample_metric,
+          clue.value==null ? null : Number(clue.value),clue.maximum ?? null,targets,normalized(clue.possible_anchors),!!clue.same_category,turn]));
+      }
+      const skill=frame.yeSkill;
+      if (skill?.active) for (const row of skill.rounds || []) {
+        if (row.status==="confirmed" && row.category && row.skillRound<=skill.currentRound &&
+            (row.time==null || row.time<=frame.time+.005001))
+          seen.add(JSON.stringify(["skill",row.skillRound,row.category]));
+      }
+      if (frame.phase==="settlement" || (frame.analysisChanged ?? (seen.size>count))) visible.push(i);
+    }
+    return visible;
+  }
+
+  function latestCardReading(frames,seen) {
+    let latest;
+    for (const frame of frames) {
+      if (!["purchase","public","auction"].includes(frame.phase)) continue;
+      const cards=[];
+      for (const clue of frame.clues || []) {
+        if (clue.source?.phase && clue.source.phase!==frame.phase) continue;
+        const text=String(clue.text || clue.raw || "").trim();
+        if (!text) continue;
+        const card=clue.source?.card;
+        const key=JSON.stringify([frame.phase,card,text.normalize("NFKC").replace(/\s+/g,"").replace(/[。.]+$/u,"")]);
+        const accepted=clue.enabled!==false && clue.kind!=="note" && clue.parse_status!=="unparsed";
+        // A clearer read can promote a card. A later, weaker read cannot undo it.
+        const bound=accepted && Boolean(clue.targets?.length);
+        const verified=clue.source?.textEvidence?.readings?.length>=2 && /^正文已确认[，,]位置待/.test(clue.live_status || "");
+        const stage=bound ? 3 : accepted ? 2 : verified ? 1 : 0;
+        if (seen.has(key) && seen.get(key)>=stage) continue;
+        seen.set(key,stage);
+        cards.push(clue.live_status ? {card,text,accepted,detail:clue.live_status} : {card,text,accepted});
+      }
+      if (cards.length) latest={time:frame.time,phase:frame.phase,cards};
+    }
+    return latest;
+  }
+
+  function extremeTargetNotes(frames, marks, catalog) {
+    // Only corroborated card bodies can describe an unlocated target. A single
+    // OCR suggestion and a card explicitly disabled after a conflict stay out.
+    const seen=new Map(), bound=new Set(), evidence=[];
+    const fields={ids:"id",categories:"category",rarities:"rarity",areas:"area",values:"value",widths:"width",heights:"height"};
+    const grades=["C","B","A","S","Z"], colors=["绿","蓝","紫","金","红"];
+    const supported=s=>Object.entries(s).every(([key,vs])=>Object.hasOwn(fields,key) && Array.isArray(vs) && vs.length);
+    let turn=0;
+    for (const frame of frames) {
+      turn=Math.max(turn,frame.yeSkill?.currentRound || frame.purchaseEvidence?.boardChange?.round || frame.stageEvidence?.boardChange?.round || 0);
+      for (const c of frame.clues || []) {
+        if (c.kind==="note" || c.parse_status==="unparsed") continue;
+        const readings=c.source?.textEvidence?.readings;
+        const verified=c.reviewed===true || readings?.length>=2 && readings.every(s=>typeof s==="string" && s.trim());
+        if (!verified || c.enabled===false && !/^正文已确认[，,]位置待/.test(c.live_status || "")) continue;
+        if (c.enabled!==false) evidence.push(c);
+        if (c.kind!=="extreme" || !(c.revealed?.length || c.sample_metric) || !["rarity","value","area"].includes(c.metric) ||
+            !supported(c.where || {})) continue;
+        const group=Object.entries(c.where || {}).sort().map(([k,v])=>[k,[...v].sort()]);
+        const key=JSON.stringify([c.source?.round || turn,c.source?.phase || frame.phase,c.source?.card,
+          c.metric,group,c.sample_metric,c.value,c.maximum,c.selection,[...(c.revealed || [])].sort(),c.reveal_count]);
+        if (c.targets?.length) {bound.add(key);seen.delete(key);}
+        else if (!bound.has(key)) seen.set(key,{clue:c,frame});
+      }
+    }
+    if (!seen.size) return [];
+    const catalogById=new Map(catalog.map(i=>[i.id,i]));
+    const cutoff=frames.at(-1)?.time;
+    const facts=marks.map(m=>{
+      const i=catalogById.get(m.item_id);
+      const shape=i?.cells || (m.outline!=="dashed" && m.cells);
+      const attr={id:m.item_id,rarity:i?.rarity || m.rarity,
+        category:i?.category || (m.category_verified_at>cutoff ? undefined : m.category),
+        value:i?.value,area:shape?.length || (i?.width && i.height ? i.width*i.height : undefined),
+        width:i?.width || (m.outline!=="dashed" ? m.width : undefined),
+        height:i?.height || (m.outline!=="dashed" ? m.height : undefined)};
+      return {attr,pos:"R"+m.row+"C"+m.col};
+    });
+    const subset=(a,b)=>Object.entries(b).every(([k,vs])=>fields[k] && Array.isArray(vs) &&
+      Array.isArray(a[k]) && a[k].length && a[k].every(v=>vs.includes(v)));
+    const notes=[];
+    for (const row of seen.values()) {
+      const c=row.clue, metric=c.metric, scope=c.where || {};
+      const level=v=>metric==="rarity" ? (grades.includes(v) ? grades.indexOf(v) : undefined) :
+        (Number.isSafeInteger(v) && v>=0 ? v : undefined);
+      const label=n=>metric==="rarity" ? grades[n]+"（"+colors[n]+"）" : n.toLocaleString("zh-CN")+(metric==="area" ? " 格" : "");
+      let low, high=metric==="rarity" ? grades.length-1 : undefined, reason="",capReason="";
+      for (const {attr,pos} of facts) {
+        if (!Object.entries(scope).every(([k,vs])=>vs.includes(attr[fields[k]]))) continue;
+        const n=level(attr[metric]);
+        if (n!=null && (low==null || n>low)) { low=n; reason=pos+" 已确认"; }
+      }
+      for (const other of evidence) {
+        const group=other.where || {};
+        if (!supported(group)) continue;
+        const hasMember=(["count","cells","value","all"].includes(other.kind) && Number(other.value)>0) ||
+          other.kind==="average" || other.kind==="extreme" || Boolean(other.targets?.length);
+        const attribute={rarity:"rarities",area:"areas",value:"values"}[metric];
+        if (hasMember && group[attribute]?.length && subset(group,scope)) {
+          const levels=group[attribute].map(level);
+          if (levels.every(n=>n!=null) && (low==null || Math.min(...levels)>low)) {
+            low=Math.min(...levels);reason="已确认此范围内有藏品";
+          }
+        }
+        if (other.kind!=="extreme" || other.metric!==metric || other.maximum==null) continue;
+        const n=level(other.maximum);
+        if (n==null) continue;
+        if (subset(group,scope) && (low==null || n>low)) {low=n;reason="已采用的极值线索";}
+        if (subset(scope,group) && (high==null || n<=high)) {high=n;capReason="已采用的极值线索";}
+      }
+      if (low==null && !capReason || low!=null && high!=null && low>high) continue;
+      const noun={rarity:"品质",area:"占格",value:"价值"}[metric];
+      const terms=low!=null && low===high ? "确定为"+label(low) :
+        low!=null && capReason ? "在 "+label(low)+" 至 "+label(high)+" 之间" :
+        low!=null ? "至少为"+label(low) : "至多为"+label(high);
+      notes.push({...row,note:"目标"+noun+terms+"，位置待确认",basis:[...new Set([reason,capReason].filter(Boolean))].join("、")});
+    }
+    return notes;
+  }
+
+  function preferredGameWindow(windows,selectedId) {
+    const selected=windows.find(row=>String(row.id)===selectedId);
+    if (selected) return selected;
+    const titles=/^(绝区零|絕區零|ゼンレスゾーンゼロ|Zenless Zone Zero)$/iu;
+    return windows.find(row=>titles.test(row.title.trim()));
+  }
+
+  return {CandidateTracker,inspectPixels,pick,step,sampleWidth,sampleHeight,analysisIndices,latestCardReading,preferredGameWindow,extremeTargetNotes,
     periodicCells,groupFlashes,changedMarks,mayPointToItems,flashSample,analyzeFlashes};
 })();
 

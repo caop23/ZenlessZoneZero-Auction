@@ -7,6 +7,7 @@ from unittest.mock import patch
 from ortools.sat.python import cp_model
 
 from auction import solver, valuation
+from auction import warehouse_prior
 from auction.linear_bounds import packing_bounds
 from auction.price_lattice import counts_for_value
 from auction.replay_library import ReplayLibrary
@@ -19,6 +20,46 @@ def item(key, price, grade="A", width=1, height=1):
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_hidden_grade_proofs_and_whole_layout(self):
+        from auction.feasible_warehouse import check_hidden_grade
+        replay = {"settings":{"rows":1,"cols":2,"valuation_prior":"rich_layout"},
+                  "catalog":[item("gold",500,"S"),item("cheap",10,"B")],
+                  "frames":[{"marks":[{"row":1,"col":1,"rarity":"S"}],
+                             "clues":[{"kind":"cells","where":{"rarities":["S"]},"value":1},
+                                      {"kind":"cells","value":2}]}]}
+        cases = check_hidden_grade(replay,0,"S",2)
+        self.assertEqual(cases["present"]["status"],"INFEASIBLE")
+        self.assertEqual(cases["absent"]["hidden_value"],10)
+        estimate = valuation.estimate(replay,0,2)
+        self.assertEqual(estimate["value"],510)
+        self.assertEqual(sum(p["value"] for p in estimate["layout"]),510)
+        self.assertEqual(estimate["known_value"],500)
+        replay["frames"][0]["marks"][0].pop("rarity")
+        mixed = check_hidden_grade(replay,0,"S",2)
+        self.assertTrue(all(r.get("layout") for r in mixed.values()))
+
+    def test_rich_split_excludes_own_match_in_both_components(self):
+        own_key = valuation.sample_identity("test-match")
+        replay = {"videoMatch": "test-match", "settings": {"valuation_prior": "rich_split",
+                  "rows": 10, "cols": 12}, "catalog": [item("a", 100), item("z", 1000, "Z")],
+                  "frames": [{"marks": [{"row": 1, "col": 1, "item_id": "z"}]}]}
+        other = {("A", 1): [100]*12, ("Z", 1): [1000]}
+        with patch.object(valuation, "SETTLEMENTS", {"other": other}):
+            expected = valuation.estimate(replay, 0)
+            actual = valuation.estimate(replay, 0, additional_samples={own_key: {("Z",1): [1000]*99}})
+        self.assertEqual(actual["prior_rounds"], 1)
+        for field in ("known_value", "hidden_value", "value"):
+            self.assertEqual(actual[field], expected[field])
+        self.assertEqual(actual["known_value"], 1000)
+
+    def test_visible_grade_is_discounted_only_for_remaining_stock(self):
+        catalog = {i: {"id": i, "rarity": i} for i in ("S","C")}
+        original = {"S": 1., "C": 1.}
+        weights = warehouse_prior.remaining_weights(catalog, original, {(1,1): [catalog["S"]]},
+                                                    original, [{("S",1): [800], ("C",1): [3]}])
+        self.assertEqual(weights, {"S": .1, "C": 1.})
+        self.assertEqual(original, {"S": 1., "C": 1.})
+
     def test_point_respects_adopted_clues_and_ignores_future_clues(self):
         replay = {
             "settings": {"rows": 1, "cols": 3},
@@ -95,6 +136,15 @@ class ReferenceTests(unittest.TestCase):
             self.assertEqual(valuation.select_prior(replay, 10, 12), ((), {}, ()))
             replay["settings"]["valuation_prior"] = "rich"
             self.assertEqual(valuation.select_prior(replay, 2, 2), ((), {}, ()))
+
+    def test_item_calibrated_price_smoothing(self):
+        items = [dict(id=name, rarity="S", area=2, value=value)
+                 for name, value in [("cheap", 100), ("rare", 10_000)]]
+        observations = {("S", 2): {100: 2, 10_000: 1}}
+        weights = valuation.catalog_weights(items, observations, item_calibrated=True)
+        self.assertAlmostEqual(weights["cheap"] / weights["rare"], 50 / 49)
+        original = valuation.catalog_weights(items, observations)
+        self.assertGreater(original["cheap"] / original["rare"], 50 / 49)
 
     def test_prior_prefers_similar_occupancy_inside_a_broad_weight_floor(self):
         self.assertGreater(valuation.sample_weight(108, 28, 106, {"count": 28}),

@@ -2,8 +2,8 @@
   "reference": [1280, 588],
   "tesseract": "",
   "language": "chi_sim+eng",
-  "board": {"enabled": true, "region": [262, 128, 444, 372], "grid": [10, 12], "fill_min": 34, "color_fill_min": 31, "gap_min": 15},
-  "clues": {"enabled": true, "region": [849, 139, 247, 309]},
+  "board": {"enabled": true, "region": [179, 129, 540, 369], "grid": [10, 12], "fill_min": 34, "color_fill_min": 31, "gap_min": 15},
+  "clues": {"enabled": true, "stage_cards": true, "region": [765, 127, 446, 360]},
   "catalog": {
     "first_card": [823, 96, 168, 100],
     "stride": [174, 107],

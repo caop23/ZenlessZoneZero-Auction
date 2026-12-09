@@ -9,6 +9,22 @@ from auction.vision import ability_clues, choose_price, dashed_tile, observed_cl
 
 
 class SolverTests(unittest.TestCase):
+    def test_extreme_preview_respects_scope_and_time(self):
+        replay = {"settings":{"rows":1,"cols":3},
+                  "catalog":[dict(id=g+cat,category=cat,rarity=g,value=10,height=1,width=1)
+                             for g in ("A","S","Z") for cat in ("工业物资","珠宝饰品")]}
+        clue = {"kind":"extreme","metric":"rarity","targets":[[1,1]]}
+        replay["frames"] = [{"clues":[clue],"marks":[dict(row=1,col=2,rarity="S",category="工业物资")]},
+                            {"marks":[dict(row=1,col=3,item_id="Z珠宝饰品")]}]
+        def grades(i):
+            return {item["rarity"] for item in preview_cell(replay,i,1,1)["unresolved"]}
+        self.assertEqual(grades(0),{"S","Z"})
+        self.assertEqual(grades(1),{"Z"})
+        clue["where"] = {"categories":["工业物资"]}
+        self.assertEqual(grades(1),{"S","Z"})
+        clue["targets"] = []
+        self.assertEqual(grades(1),{"A","S","Z"})
+
     def test_dashed_quality_anchor_and_solid_single_cell_have_different_footprints(self):
         tile = Image.new("RGB", (50, 50), (45, 30, 50))
         draw = ImageDraw.Draw(tile)
