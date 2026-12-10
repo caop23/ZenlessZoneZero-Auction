@@ -284,13 +284,19 @@ function displayYeSkill(skill,chooseRole=false,finished=false) {
     }
     if (category) {
       const excludedStarts=new Set();
+      let allowedStarts=null;
       for (const frame of replay.frames.slice(0,selected+1)) for (const clue of frame.clues || []) {
         if (clue.enabled!==false && clue.source?.character==="叶瞬光" && clue.source.skillRound===n &&
             clue.where?.categories?.includes(category)) {
+          if (Array.isArray(clue.possible_anchors)) {
+            const current=new Set(clue.possible_anchors.map(String));
+            allowedStarts=allowedStarts===null ? current : new Set([...allowedStarts].filter(p=>current.has(p)));
+          }
           for (const pos of clue.excluded_anchors || []) excludedStarts.add(String(pos));
         }
       }
-      if (row.board_status==="complete" && Number.isInteger(row.possible_count))
+      if (allowedStarts!==null) notes.push("可能起点 "+[...allowedStarts].filter(p=>!excludedStarts.has(p)).length+" 处");
+      else if (row.board_status==="complete" && Number.isInteger(row.possible_count))
         notes.push("可能起点 "+row.possible_count+" 处");
       else if (excludedStarts.size) notes.push("已排除 "+excludedStarts.size+" 个藏品起点");
       else if (row.board_status==="partial") notes.push("已按可见轮廓筛选");

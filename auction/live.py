@@ -98,6 +98,7 @@ class LiveRound:
         self.mark_checks = live_board.MarkChecks()
         self.ability = opening_capture.AbilityObservation()
         self.ye = ye_skill.YeSkill(enabled=config.get("character") == "ye_shunguang")
+        self.outline_review = ye_skill.PostSkillOutlines()
         self.ye_turn = 0
         self.delta_applied = {}
         self.delta_retry = {}
@@ -139,7 +140,7 @@ class LiveRound:
             evidence = self.ye.rounds[turn-1].get("evidence",{})
             choices = evidence.get("categories",[])
             signature = (tuple((pos,tuple(sorted(attrs.items()))) for pos,attrs in sorted(items.items())),
-                         tuple(choices))
+                         tuple(choices),tuple(map(tuple,self.ye.rounds[turn-1].get("association",{}).get("possibleOrigins",()))))
             if choices and self.delta_applied.get(turn) != signature:
                 yield turn,items,choices,signature
 
@@ -384,6 +385,10 @@ class LiveRound:
 
         prior_categories = skill_categories(self.replay.get("yeSkill",{}))
         skill_now = self.ye.snapshot() if self.ye.active else {}
+        if image is not None and (second.get("ability") or board and board.get("boardLayout")) and not evidence:
+            clues.extend(self.outline_review.observe({"phase":phase,"time":elapsed,"yeSkill":skill_now,
+                         "evidenceTime":second.get("evidenceTime",elapsed),
+                         "marks":board.get("stable",()) if board else (),"clues":clues},self.profile,image))
         if not (clues or board_changed or retry_marks or second.get("ability") or rules or local_rules or identity_rules or grade_rules or exclusions or ye_rules
                 or ye_board_changed or delta_due or skill_categories(skill_now) != prior_categories):
             return None

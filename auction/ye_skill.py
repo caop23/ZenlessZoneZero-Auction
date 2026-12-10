@@ -110,7 +110,8 @@ def _skill_surface(image, layout):
 def skill_roster(images, profile, category, changes, known):
     """Bound every possible origin on both post-effect screens before closing the class."""
     layout = {**profile["board"], "reference":profile["reference"]}
-    surfaces = [_skill_surface(vision.normalize(image,profile),layout) for image in images]
+    pictures = [vision.normalize(image,profile) for image in images]
+    surfaces = [_skill_surface(image,layout) for image in pictures]
     accounted = surfaces[0][1] & surfaces[1][1]
     origins = set()
     for pos in known.keys() | changes.keys():
@@ -122,6 +123,8 @@ def skill_roster(images, profile, category, changes, known):
         if not w or not h:
             if mark.get("category")==category:
                 return None
+            if mark.get("outline")=="dashed" and all(dashed_at(image,layout,pos) for image in pictures):
+                accounted[pos[0]-1,pos[1]-1] = True
             continue
         if mark.get("cells") and set(map(tuple,mark["cells"])) != {
                 (dr,dc) for dr in range(h) for dc in range(w)}:
@@ -139,6 +142,159 @@ def skill_roster(images, profile, category, changes, known):
     if changes.keys() <= origins and accounted.all():
         return sorted(origins)
     return None
+
+
+def dashed_at(image, layout, pos):
+    x,y,w,h = layout["region"]
+    rows,cols = layout["grid"]
+    r,c = pos
+    return vision.dashed_tile(image,x+(c-1)*w/cols,y+(r-1)*h/rows,w/cols,h/rows)
+
+
+class PostSkillOutlines:
+    """Compare each unresolved outline across post-effect screenshots, independently of other tiles."""
+    def __init__(self):
+        self.previous = {}
+        self.excluded = set()
+        self.dashed = set()
+        self.allowed = {}
+
+    def observe(self, frame, profile, image=None):
+        for m in frame.get("marks",()):
+            pos = m["row"],m["col"]
+            if m.get("width") or m.get("cells") or m.get("item_id") or m.get("category"):
+                self.dashed.discard(pos)
+            elif m.get("outline")=="dashed":
+                self.dashed.add(pos)
+        for clue in frame.get("clues",()):
+            if (not clue.get("enabled",True) or set(clue.get("where",{}))!={"categories"}
+                    or len(clue["where"]["categories"]) != 1):
+                continue
+            cat, = clue["where"]["categories"]
+            self.excluded.update((cat,tuple(pos)) for pos in clue.get("excluded_anchors",()))
+            if "possible_anchors" in clue:
+                origins = set(map(tuple,clue["possible_anchors"]))
+                self.allowed[cat] = self.allowed.get(cat,origins) & origins
+        skill = frame.get("yeSkill") or {}
+        if (not skill.get("active") or not self.dashed or frame.get("phase") not in
+                ("ability","board","purchase","public","auction") or frame.get("purchaseEvidence") or frame.get("stageEvidence")):
+            return []
+        at = frame.get("evidenceTime",frame.get("time",0))
+        pending = {}
+        for row in skill.get("rounds",()):
+            name, turn = row.get("category"),row.get("skillRound")
+            if row.get("status")!="confirmed" or not name or row.get("board_status")=="complete":
+                continue
+            # A delayed OCR packet can predate the visible activation. Allow animations to settle.
+            effect = (row.get("association") or {}).get("afterTime")
+            if effect is None:
+                effect = row.get("time")
+            if effect is None or at < effect+1:
+                continue
+            targets = set(map(tuple,(row.get("evidence") or {}).get("anchors",())))
+            positions = {p for p in self.dashed-targets if (name,p) not in self.excluded}
+            positions &= self.allowed.get(name,positions)
+            if positions:
+                pending[turn,name] = positions
+        if not pending or not profile.get("reference") or not (profile.get("board") or {}).get("region"):
+            return []
+        if image is None:
+            if not (frame.get("image") or "").startswith("data:image/"):
+                return []
+            try:
+                image = vision.decode_image(frame["image"])
+            except (OSError,ValueError):
+                return []
+        game_turn = ye_screen.round_of(image)
+        if not game_turn or vision.pictured_phase(vision.phase_crop(image)) not in ("purchase","public","auction"):
+            return []
+        normal = vision.normalize(image,profile)
+        layout = profile["board"]
+        seen = {p for p in set.union(*pending.values()) if dashed_at(normal,layout,p)}
+        result = []
+        picture_id = hash(frame["image"]) if frame.get("image") else hash(image.tobytes())
+        for (turn,name), positions in pending.items():
+            if game_turn < turn:
+                continue
+            current = positions & seen
+            prior_time, prior, prior_id = self.previous.get(name,(-100,set(),None))
+            if at<=prior_time or picture_id == prior_id:
+                continue
+            self.previous[name] = at,current,picture_id
+            matched = current & prior if at-prior_time<=12 else set()
+            if matched:
+                self.excluded.update((name,p) for p in matched)
+                result.append({"id":f"ye-dashed-{frame.get('id',at)}-{turn}","kind":"reveal",
+                               "where":{"categories":[name]},"targets":[],"enabled":True,
+                               "excluded_anchors":[list(p) for p in sorted(matched)],
+                               "text":f"第{turn}回合揭示{name}后，仍为虚线的起点排除该品类",
+                               "source":{"phase":"ability","character":"叶瞬光","skillRound":turn,
+                                         "origin":"post_skill_outline","boardTimes":[prior_time,at]}})
+        return result
+
+
+class SavedSkillReview:
+    """Feed stored snapshots in capture order. Never use a later frame to amend an earlier one."""
+    def __init__(self):
+        self.local = PostSkillOutlines()
+        self.known = {}
+        self.previous = None
+        self.closed = set()
+
+    def observe(self, frame, profile):
+        rules = self.local.observe(frame,profile)
+        for m in frame.get("marks",()):
+            known = self.known.setdefault((m["row"],m["col"]),{})
+            if m.get("width"):
+                known.pop("outline",None)
+            known.update(m)
+        for clue in frame.get("clues",()):
+            if clue.get("enabled",True) and "possible_anchors" in clue and clue.get("source",{}).get("character")=="叶瞬光":
+                self.closed.update(clue.get("where",{}).get("categories",()))
+        skill = frame.get("yeSkill") or {}
+        turn = skill.get("currentRound")
+        row = next((r for r in skill.get("rounds",()) if r.get("skillRound")==turn),{})
+        category = row.get("category")
+        prior = self.previous
+        self.previous = None
+        if (not skill.get("active") or not category or category in self.closed or not profile.get("reference")
+                or not (profile.get("board") or {}).get("region") or not frame.get("image")
+                or frame.get("phase") not in ("ability","board","purchase") or frame.get("purchaseEvidence")
+                or frame.get("stageEvidence")):
+            return rules
+        at = frame.get("evidenceTime",frame["time"])
+        self.previous = (turn,category,at,frame["image"])
+        for clue in frame.get("clues",()):
+            src = clue.get("source",{})
+            if (not prior or prior[:2]!=(turn,category) or not 0 < at-prior[2] <= 4
+                    or prior[3]==frame["image"] or not clue.get("enabled",True) or not clue.get("same_category")
+                    or src.get("character")!="叶瞬光" or src.get("skillRound")!=turn
+                    or clue.get("where",{}).get("categories")!=[category]
+                    or not (src.get("association") or {}).get("anchors")):
+                continue
+            targets = set(map(tuple,clue.get("targets",())))
+            if not targets or any(self.known.get(p,{}).get("category")!=category for p in targets):
+                continue
+            try:
+                images = tuple(vision.decode_image(data) for data in (prior[3],frame["image"]))
+            except (ValueError,OSError):
+                continue
+            if any(ye_screen.round_of(im)!=turn or vision.pictured_phase(vision.phase_crop(im))!="purchase" for im in images):
+                continue
+            changes = {p:{k:self.known[p][k] for k in ("width","height","rarity","category") if k in self.known[p]} for p in targets}
+            origins = skill_roster(images,profile,category,changes,self.known)
+            if origins is None or set(origins)!=targets:
+                continue
+            rules.append({"id":f"ye-roster-{frame.get('id',at)}-{turn}","kind":"reveal","enabled":True,
+                          "selection":"all","revealed":["shape","rarity"],"where":{"categories":[category]},
+                          "targets":[],"possible_anchors":[list(p) for p in origins],
+                          "text":f"第{turn}回合全部{category}的起点已核对",
+                          "source":{"phase":"ability","character":"叶瞬光","skillRound":turn,
+                                    "origin":"post_skill_roster","boardTimes":[prior[2],at]}})
+            self.closed.add(category)
+            self.local.allowed[category] = set(origins)
+            break
+        return rules
 
 
 def manual_board_rule(frames, turn, category, known, templates, profile):
@@ -267,7 +423,9 @@ class YeSkill:
             updated[r,c] = {**old,**attrs}
         symbols = {m["category"] for m in updated.values() if m.get("category")}
         confirmed = self.rounds[turn-1]["category"]
-        if len(symbols) > 1 or (confirmed and symbols and confirmed not in symbols) or updated == prior:
+        old_origins = self.rounds[turn-1].get("association",{}).get("possibleOrigins")
+        new_roster = association and association.get("rosterCategory") and association.get("possibleOrigins") != old_origins
+        if len(symbols) > 1 or (confirmed and symbols and confirmed not in symbols) or (updated == prior and not new_roster):
             return False
         self.changes[turn] = updated
         if association:

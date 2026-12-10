@@ -24,7 +24,7 @@ import webbrowser
 
 from PIL import UnidentifiedImageError
 
-from . import capture, catalog_walk, item_art, solver, valuation, vision
+from . import capture, catalog_walk, item_art, solver, valuation, vision, ye_skill
 from .replay_library import ReplayLibrary
 from .valuation_samples import verified_sample
 
@@ -112,13 +112,31 @@ def _load_live_draft(path, revision, library):
     replay = payload.get("replay") or {}
     if replay.get("catalog") and replay.get("frames") and replay.get("boardEvidenceVersion",0)<2:
         try:
-            return refresh(payload,library.reference_samples())
+            return refresh(review_outlines(payload),library.reference_samples())
         except (KeyError,ValueError,TypeError,OSError):
             # Older drafts may include screenshots or edits unsuitable for
             # reanalysis. They must still open with their original evidence.
             original = read_json(path)
             original["replay"]["frames"][-1].setdefault("warnings",[]).append("部分历史画面无法复核，已载入原草稿。")
             return original
+    return review_outlines(payload)
+
+
+def review_outlines(payload):
+    reader = ye_skill.SavedSkillReview()
+    from .archive_outline import OutlineEvidence
+    legacy = OutlineEvidence() if payload["replay"].get("boardEvidenceVersion",0)<2 else None
+    for frame in payload["replay"]["frames"]:
+        if legacy and frame.get("boardLayout"):
+            try:
+                picture = vision.decode_image(frame.get("image"))
+            except (OSError,ValueError):
+                picture = None
+            legacy.observe(frame,picture)
+        rules = reader.observe(frame,payload.get("profile",{}))
+        if rules:
+            frame["clues"] = [*frame.get("clues",()),*rules]
+            frame["analysisChanged"] = True
     return payload
 
 
@@ -259,6 +277,10 @@ class RunningCapture:
     """Keep the existing overlay as capture owner while this process serves current solvers."""
     def __init__(self, port, instance, run):
         self.port, self.instance, self.run = port, instance, run
+        self.review_lock = Lock()
+        self.review_round = None
+        self.review_rules = []
+        self.profile = {}
 
     def request(self, path, data=None):
         with closing(HTTPConnection("127.0.0.1",self.port,timeout=10)) as client:
@@ -281,6 +303,28 @@ class RunningCapture:
         query = urlencode({"run":run,"after":after,"probe":int(probe)})
         result = self.request("/api/live-feed?"+query)
         if result and result.get("run") == self.run:
+            if result.get("frames") and not probe:
+                with self.review_lock:
+                    start = result["from"]
+                    if result.get("config"):
+                        self.profile = result["config"]["profile"]
+                    if self.review_round != result["round"] or start > len(self.review_rules) or not self.profile:
+                        if start or not self.profile:
+                            result = self.request("/api/live-feed")
+                            if not result or result.get("run")!=self.run:
+                                return {"run":None,"round":None,"seq":0,"status":"idle","changed":False}
+                            self.profile = result["config"]["profile"]
+                            start = 0
+                        self.review_round = result["round"]
+                        self.review_reader = ye_skill.SavedSkillReview()
+                        self.review_rules = []
+                    for index,frame in enumerate(result["frames"],start):
+                        if index == len(self.review_rules):
+                            self.review_rules.append(self.review_reader.observe(frame,self.profile))
+                        rules = self.review_rules[index]
+                        if rules:
+                            frame["clues"] = [*frame.get("clues",()),*rules]
+                            frame["analysisChanged"] = True
             return result
         return {"run":None,"round":None,"seq":0,"status":"idle","changed":False}
 
@@ -378,6 +422,7 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/library/"):
                 record = self.server.library.get(path.removeprefix("/api/library/"))
                 if record is not None:
+                    review_outlines(record["payload"])
                     return self.json_reply(record)
                 return self.json_reply({"error": "未找到这场对局"}, 404)
             return self.json_reply({"error": "未找到页面"}, 404)

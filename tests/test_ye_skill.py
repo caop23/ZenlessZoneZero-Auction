@@ -2,11 +2,12 @@ import json
 import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
 from auction import live, solver, valuation, vision
-from auction.ye_skill import YeSkill, skill_roster
+from auction.ye_skill import PostSkillOutlines, SavedSkillReview, YeSkill, skill_roster
 
 
 class YeSkillTests(unittest.TestCase):
@@ -25,6 +26,77 @@ class YeSkillTests(unittest.TestCase):
         ImageDraw.Draw(obscured).rectangle((50,2,69,21),fill="purple")
         for pair in ((image,obscured),(obscured,image)):
             self.assertIsNone(skill_roster(pair,profile,"日用服饰",changed,previous))
+
+    def test_dashed_exclusion_for_each_category_and_turn_without_whole_board_stability(self):
+        image,board,_ = self.fixture()
+        profile = {"board":board["boardLayout"],"reference":[128,96]}
+        for turn in (1,2,3):
+            for category in vision.ALIASES:
+                with self.subTest(turn=turn,category=category):
+                    reader = PostSkillOutlines()
+                    row = {"status":"confirmed","skillRound":turn,"category":category,"time":10,
+                           "evidence":{"anchors":[[1,2]]}}
+                    frame = {"phase":"board","yeSkill":{"active":True,"rounds":[row]},
+                             "marks":[{"row":1,"col":i,"outline":"dashed"} for i in (1,2,3)]}
+                    with patch("auction.ye_skill.ye_screen.round_of",return_value=turn), \
+                         patch("auction.ye_skill.vision.pictured_phase",return_value="purchase"), \
+                         patch("auction.ye_skill.dashed_at",side_effect=lambda im,layout,pos:pos[1]!=3):
+                        observe = lambda at,token:reader.observe({**frame,"time":at,"image":token},profile,image)
+                        self.assertFalse(observe(9,"early"))
+                        self.assertFalse(observe(11,"first"))
+                        self.assertFalse(observe(12,"first"))
+                        rules = observe(13,"second")
+                        self.assertEqual([r["excluded_anchors"] for r in rules],[[[1,1]]])
+                        self.assertEqual(rules[0]["where"]["categories"],[category])
+                        self.assertFalse(observe(14,"third"))
+
+    def test_pair_accounts_for_a_dashed_anchor_without_assuming_its_size(self):
+        image,board,_=self.fixture()
+        profile={"board":board["boardLayout"],"reference":[128,96]}
+        image=image.resize((128,96))
+        profile["board"]={**profile["board"],"reference":[128,96],"region":[0,0,128,96]}
+        category="日用服饰"
+        known={(1,1):{"category":category,"width":1,"height":1,"rarity":"A"},
+               (1,2):{"outline":"dashed","rarity":"S"},
+               (1,3):{"width":1,"height":1,"category":"工业物资"},
+               (1,4):{"width":1,"height":1,"category":"工业物资"}}
+        for reads,expected in (([True,True],[(1,1)]),([True,False],None),([False],None)):
+            with patch("auction.ye_skill.dashed_at",side_effect=reads):
+                self.assertEqual(skill_roster((image,image.copy()),profile,category,{(1,1):known[1,1]},known),expected)
+
+    def test_saved_capture_requires_current_turn_photos_and_complete_roster(self):
+        reader = SavedSkillReview()
+        image,board,_ = self.fixture()
+        profile = {"board":board["boardLayout"],"reference":[128,96]}
+        category = "日用服饰"
+        row = {"status":"confirmed","skillRound":2,"time":2,"category":category}
+        src = {"phase":"ability","character":"叶瞬光","skillRound":2,"association":{"anchors":[[1,1]]}}
+        clue = {"enabled":True,"same_category":True,"targets":[[1,1]],"where":{"categories":[category]},"source":src}
+        frame = {"time":3,"phase":"ability","image":"first","yeSkill":{"active":True,"currentRound":2,"rounds":[row]},
+                 "marks":[dict(row=1,col=1,width=1,height=1,rarity="S",category=category)],"clues":[clue]}
+        with patch("auction.ye_skill.vision.decode_image",return_value=image), \
+             patch("auction.ye_skill.vision.pictured_phase",return_value="purchase"), \
+             patch("auction.ye_skill.ye_screen.round_of",return_value=2), \
+             patch("auction.ye_skill.skill_roster",side_effect=[None,[(1,1)]]) as roster:
+            self.assertFalse(reader.observe(frame,profile))
+            self.assertFalse(reader.observe({**frame,"time":4},profile))
+            self.assertFalse(reader.observe({**frame,"time":5,"image":"second"},profile))
+            rule, = reader.observe({**frame,"time":6,"image":"third"},profile)
+            self.assertEqual(rule["possible_anchors"],[[1,1]])
+            self.assertEqual(rule["source"]["boardTimes"],[5,6])
+            self.assertFalse(reader.observe({**frame,"time":7,"image":"fourth"},profile))
+            self.assertEqual(roster.call_count,2)
+            self.assertNotIn("possible_anchors",clue)
+
+    def test_later_complete_evidence_can_upgrade_same_delta_only_once(self):
+        skill = YeSkill(True)
+        skill.observe_round(2)
+        items = [(1,1,2,1,"S","日用服饰")]
+        assoc = {"beforeTime":2,"afterTime":4,"anchors":[{"row":1,"col":1,"fields":["category"]}]}
+        self.assertTrue(skill.record_delta(2,items,assoc))
+        proved = {**assoc,"rosterCategory":"日用服饰","possibleOrigins":[[1,1]]}
+        self.assertTrue(skill.record_delta(2,items,proved))
+        self.assertFalse(skill.record_delta(2,items,proved))
 
     def test_three_distinct_choices_without_guessing_or_cross_match_state(self):
         skill = YeSkill()
