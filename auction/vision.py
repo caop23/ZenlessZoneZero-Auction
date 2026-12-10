@@ -13,6 +13,8 @@ from math import ceil, floor
 import os
 import re
 import shutil
+import sys
+from pathlib import Path
 from statistics import median
 import subprocess
 from time import perf_counter
@@ -70,17 +72,29 @@ def crop(image, region):
     return image.crop((x, y, x + width, y + height))
 
 
+def ocr_environment(language):
+    env = os.environ.copy()
+    env.setdefault("OMP_THREAD_LIMIT", "1")
+    # Both start-live.cmd layouts keep ocr-data alongside the Python environment.
+    # The server and its capture child can also be launched without that script.
+    if not env.get("TESSDATA_PREFIX"):
+        app = Path(__file__).resolve().parents[1]
+        for directory in (app / ".runtime" / "ocr-data", Path(sys.prefix).parent / "ocr-data"):
+            if all((directory / (name + ".traineddata")).is_file() for name in language.split("+")):
+                env["TESSDATA_PREFIX"] = str(directory)
+                break
+    return env
+
+
 @lru_cache(maxsize=384)
 def run_ocr(executable, image, language, psm, whitelist, tsv=False):
     command = [executable, "stdin", "stdout", "-l", language, "--psm", str(psm)]
     if whitelist:
         command += ["-c", f"tessedit_char_whitelist={whitelist}"]
     if tsv:
-        command.append("tsv")
-    environment = dict(os.environ)
-    environment.setdefault("OMP_THREAD_LIMIT", "1")
+        command += ["-c", "tessedit_create_tsv=1"]
     result = subprocess.run(command, input=image, capture_output=True, timeout=20,
-                            env=environment,
+                            env=ocr_environment(language),
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode:
         raise ValueError(result.stderr.decode("utf-8", "replace").strip())
@@ -95,6 +109,10 @@ def resolve_ocr_executable(command, path, extensions):
 def ocr_executable(profile):
     executable = resolve_ocr_executable(profile.get("tesseract") or "tesseract",
                                         os.environ.get("PATH"), os.environ.get("PATHEXT"))
+    if not executable and not profile.get("tesseract") and os.name=="nt":
+        default = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Tesseract-OCR/tesseract.exe"
+        if default.is_file():
+            executable = str(default)
     if not executable:
         raise ValueError("找不到 Tesseract，请在识别配置里填写可执行文件路径")
     return executable

@@ -601,15 +601,12 @@ class LiveRound:
 
 
 def check_ocr(profile):
-    if not profile.get("tesseract"):
-        default = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Tesseract-OCR/tesseract.exe"
-        if default.is_file():
-            profile["tesseract"] = str(default)
     executable = vision.ocr_executable(profile)
+    required = {"chi_sim","eng"} | set(profile.get("language", "chi_sim+eng").split("+"))
     languages = subprocess.run([executable, "--list-langs"], capture_output=True, timeout=8,
+                               env=vision.ocr_environment("+".join(sorted(required))),
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
-    missing = ({"chi_sim", "eng"} | set(profile.get("language", "chi_sim+eng").split("+"))) - set(
-        languages.stdout.decode("utf8", "replace").splitlines())
+    missing = required - set(languages.stdout.decode("utf8", "replace").splitlines())
     if missing:
         raise ValueError("Tesseract 缺少语言包：" + "、".join(sorted(missing)))
 
