@@ -3119,6 +3119,8 @@ bind("live-mode",async()=>{
 bind("live-refresh",listLiveWindows);
 bind("live-start",async()=>{
   if (!$("live-window").value) throw Error("请选择游戏窗口");
+  const backend=await api("live-feed?probe=1");
+  if (!backend.qualityOrigins) throw Error("此页面仍连接旧版求解器。请双击 start-live.cmd 打开新版工作台，已有采集可在新版实时棋盘中继续查看。");
   const {catalog, complete} = replay;
   const settings = {...replay.settings, valuation_prior:$("live-prior").value};
   await api("live",{window:Number($("live-window").value),character:$("live-character").value,profile,templates,replay:{catalog,settings,complete,frames:[]}});

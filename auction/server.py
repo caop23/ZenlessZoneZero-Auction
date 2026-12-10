@@ -18,7 +18,7 @@ import sys
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock, Thread, Timer
 from time import sleep
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 import webbrowser
 
@@ -255,6 +255,44 @@ class LiveFeed:
                 self.replies.pop(request,None)
 
 
+class RunningCapture:
+    """Keep the existing overlay as capture owner while this process serves current solvers."""
+    def __init__(self, port, instance, run):
+        self.port, self.instance, self.run = port, instance, run
+
+    def request(self, path, data=None):
+        with closing(HTTPConnection("127.0.0.1",self.port,timeout=10)) as client:
+            try:
+                client.request("GET","/api/instance")
+            except ConnectionRefusedError:
+                return None
+            with client.getresponse() as response:
+                if response.status != 200 or response.read(129) != self.instance:
+                    return None
+            body = json.dumps(data).encode() if data is not None else None
+            client.request("POST" if body else "GET",path,body,{"Content-Type":"application/json"})
+            with client.getresponse() as response:
+                result = json.load(response)
+                if response.status != 200:
+                    raise ValueError(result.get("error","读取已有采集失败"))
+                return result
+
+    def poll(self, run, after, *, probe=False):
+        query = urlencode({"run":run,"after":after,"probe":int(probe)})
+        result = self.request("/api/live-feed?"+query)
+        if result and result.get("run") == self.run:
+            return result
+        return {"run":None,"round":None,"seq":0,"status":"idle","changed":False}
+
+    def send_ability(self, process, data):
+        if data.get("run") != self.run:
+            raise ValueError("这次采集已经切换，请刷新棋盘。")
+        answer = self.request("/api/live-ability",data)
+        if answer is None:
+            raise ValueError("原采集窗口已经关闭。")
+        return answer
+
+
 class Handler(BaseHTTPRequestHandler):
     wheel_status = ""
 
@@ -307,6 +345,8 @@ class Handler(BaseHTTPRequestHandler):
                     "run":None, "seq":0, "round":None, "status":"idle", "changed":False}
                 if probe:
                     view["build"] = BACKEND_BUILD
+                    view["sharedCapture"] = isinstance(feed,RunningCapture)
+                    view["qualityOrigins"] = True
                 return self.json_reply(view)
             if path == "/api/catalog-progress":
                 return self.json_reply({"message":type(self).wheel_status})
@@ -343,7 +383,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json_reply({"error": "未找到页面"}, 404)
         except sqlite3.Error:
             return self.json_reply({"error": "无法读取本机对局库"}, 500)
-        except (ValueError, OSError) as error:
+        except (ValueError, OSError, HTTPException) as error:
             return self.json_reply({"error": str(error)}, 400)
 
     def do_POST(self):
@@ -357,14 +397,14 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(self.dispatch(urlsplit(self.path).path, data))
         except sqlite3.Error:
             self.json_reply({"error": "无法写入本机对局库"}, 500)
-        except (KeyError, IndexError, ValueError, TypeError, ArithmeticError, OSError, UnidentifiedImageError) as error:
+        except (KeyError, IndexError, ValueError, TypeError, ArithmeticError, OSError, HTTPException, UnidentifiedImageError) as error:
             self.json_reply({"error": str(error)}, 400)
 
     def dispatch(self, path, data):
         if path == "/api/live-ability":
             feed = getattr(self.server,"live_feed",None)
             process = getattr(self.server,"live_process",None)
-            if not feed or not process or process.poll() is not None:
+            if not feed or (not isinstance(feed,RunningCapture) and (not process or process.poll() is not None)):
                 raise ValueError("请先开始实时采集。")
             if len(json.dumps(data,ensure_ascii=False)) > 4096:
                 raise ValueError("补录内容过长。")
@@ -385,6 +425,9 @@ class Handler(BaseHTTPRequestHandler):
             if config["character"] not in ("auto","ye_shunguang"):
                 raise ValueError("未知角色")
             with LIVE_LOCK:
+                feed = getattr(self.server,"live_feed",None)
+                if isinstance(feed,RunningCapture) and feed.poll("",0,probe=True)["status"] in ACTIVE_CAPTURE:
+                    raise ValueError("已有采集小窗正在运行，可直接打开实时棋盘。")
                 previous = getattr(self.server, "live_process", None)
                 if previous and previous.poll() is None:
                     raise ValueError("实时估价小窗已经打开，请先结束上一局并关闭小窗")
@@ -562,18 +605,33 @@ def running_workspace(port, state, instance_id):
             return False
 
 
-def can_reuse_backend(port):
+ACTIVE_CAPTURE = {"waiting","live","review","settled"}
+
+
+def backend_probe(port):
     with closing(HTTPConnection("127.0.0.1", port, timeout=2)) as connection:
         connection.request("GET", "/api/live-feed?probe=1")
         with connection.getresponse() as response:
             if response.status == 404:
-                return False
+                return {}
             if response.status == 200:
                 data = json.loads(response.read(4096))
                 if isinstance(data, dict) and {"run", "seq", "status", "changed"} <= data.keys():
-                    active = data.get("run") and data["status"] in ("waiting","live","review","settled")
-                    return bool(active) or data.get("build") == BACKEND_BUILD
+                    return data
             raise OSError("已找到工作区，实时查询接口状态异常")
+
+
+def can_reuse_backend(port):
+    return backend_probe(port).get("build") == BACKEND_BUILD
+
+
+def existing_capture(first_port, server_port, state, instance):
+    for port in range(first_port,min(first_port+33,65536)):
+        if port == server_port or not port_in_use(port) or not running_workspace(port,state,instance):
+            continue
+        probe = backend_probe(port)
+        if probe.get("run") and probe.get("status") in ACTIVE_CAPTURE and not probe.get("sharedCapture"):
+            return RunningCapture(port,instance,probe["run"])
 
 
 def port_in_use(port):
@@ -643,6 +701,8 @@ def main(argv=None):
         return
     server.instance_id = instance_id
     server.session_file = state
+    if args.reuse and args.port:
+        server.live_feed = existing_capture(args.port,server.server_port,state,instance_id)
     server.library = ReplayLibrary(args.state.with_suffix(".sqlite3").with_name(
         args.state.stem.removesuffix("-session") + "-library.sqlite3"))
     url = f"http://127.0.0.1:{server.server_port}/"

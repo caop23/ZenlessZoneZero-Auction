@@ -302,13 +302,42 @@ class FeedTests(unittest.TestCase):
                 server.payload["build"] = "outdated"
                 self.assertFalse(server_module.can_reuse_backend(server.server_port))
                 server.payload.update(run="existing-game",status="live")
-                self.assertTrue(server_module.can_reuse_backend(server.server_port))
+                self.assertFalse(server_module.can_reuse_backend(server.server_port))
                 server.payload["status"] = "stopped"
                 self.assertFalse(server_module.can_reuse_backend(server.server_port))
                 server.payload["build"] = server_module.BACKEND_BUILD
                 self.assertTrue(server_module.can_reuse_backend(server.server_port))
             finally:
                 server.shutdown()
+                thread.join(3)
+
+    def test_updated_workbench_follows_only_the_existing_capture(self):
+        class Quiet(Handler):
+            def log_message(self, *_):
+                pass
+
+        with LoopbackServer(("127.0.0.1",0), Quiet) as original:
+            original.instance_id = b"workspace"
+            feed = original.live_feed = LiveFeed(feed_config())
+            start_round(feed)
+            publish_clue(feed,"局一","第一帧")
+            thread = Thread(target=original.serve_forever,daemon=True)
+            thread.start()
+            try:
+                peer = server_module.RunningCapture(original.server_port,b"workspace",feed.run)
+                first = peer.poll("",0)
+                self.assertEqual(first["frames"][0]["id"],"第一帧")
+                publish_clue(feed,"局一","下一帧")
+                self.assertEqual([f["id"] for f in peer.poll(feed.run,first["seq"])["frames"]],["下一帧"])
+                with self.assertRaisesRegex(ValueError,"切换"):
+                    peer.send_ability(None,{"run":"other"})
+                original.instance_id = b"another-workspace"
+                self.assertIsNone(peer.poll("",0,probe=True)["run"])
+                original.instance_id = b"workspace"
+                original.live_feed = LiveFeed(feed_config())
+                self.assertIsNone(peer.poll("",0,probe=True)["run"])
+            finally:
+                original.shutdown()
                 thread.join(3)
 
     def test_two_older_instances_and_reuse_after_older_ports_close(self):
