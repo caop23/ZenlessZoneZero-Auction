@@ -20,6 +20,20 @@ def item(key, price, grade="A", width=1, height=1):
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_distribution_preserves_fixed_art_and_ignores_later_frames(self):
+        replay = {"settings":{"rows":1,"cols":2,"valuation_prior":"catalog"},
+                  "catalog":[item("low",10),item("high",90)],
+                  "frames":[{"marks":[{"row":1,"col":1,"item_id":"low"}],
+                             "clues":[{"kind":"cells","value":2}]},
+                            {"clues":[{"kind":"value","value":100}]}]}
+        first = valuation.distribution(replay,0)
+        self.assertEqual((first["count"],first["min"],first["max"]), (2,20,100))
+        self.assertEqual(replay["settings"]["valuation_prior"], "catalog")
+        fixed = valuation.distribution(replay,1)
+        self.assertEqual((fixed["count"],fixed["min"],fixed["max"]), (1,100,100))
+        replay["frames"][1]["clues"][0]["value"] = 180
+        self.assertEqual(valuation.distribution(replay,1)["status"], "INFEASIBLE")
+
     def test_hidden_grade_proofs_and_whole_layout(self):
         from auction.feasible_warehouse import check_hidden_grade
         replay = {"settings":{"rows":1,"cols":2,"valuation_prior":"rich_layout"},

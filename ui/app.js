@@ -52,7 +52,7 @@ function notify(message, error = false) {
 }
 
 async function api(path, data, signal) {
-  if (liveOnly && data!==undefined && !["inspect","combinations","art-match","live-ability","hidden-grade"].includes(path))
+  if (liveOnly && data!==undefined && !["inspect","combinations","art-match","live-ability","hidden-grade","distribution"].includes(path))
     throw Error("请返回工作台编辑或保存对局。");
   const req = data === undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)};
   const res = await fetch("/api/" + path,{...req,signal});
@@ -683,7 +683,16 @@ function renderSettlementBoard(frame) {
   photo.src = frame.image;
 }
 
+let warehouseRequest = null;
+function currentWarehouseRequest(request) {
+  return request && request.replay === replay && request.index === selected && request.epoch === epoch;
+}
+
 function renderBoard() {
+  if (!currentWarehouseRequest(warehouseRequest)) {
+    warehouseRequest = null;
+    $("warehouse-result").textContent = "";
+  }
   $("hidden-grade-result").textContent = "";
   renderSettlementBoard(replay.frames[selected]);
   const {rows=10,cols=12} = replay.settings;
@@ -3267,6 +3276,29 @@ bind("verify-cell",()=>{
 $("inspect-single").onclick=()=>{if(jointMode) setInspectionMode(false);};
 $("inspect-joint").onclick=()=>{if(!jointMode) setInspectionMode(true);};
 $("board-mode").onchange=renderBoard;
+bind("sample-warehouses", async () => {
+  const output = $("warehouse-result");
+  if (currentWarehouseRequest(warehouseRequest) && warehouseRequest.completed) return;
+  const request = warehouseRequest = {replay, index:selected, epoch};
+  output.textContent = "正在核验摆法…";
+  try {
+    const result = await api("distribution", {replay:solverInput(), index:selected, seconds:6});
+    if (request !== warehouseRequest || !currentWarehouseRequest(request)) return;
+    if (result.status !== "SAMPLED") {
+      output.textContent = result.status === "INFEASIBLE" ? "当前图鉴与已采用线索无可行摆法，请核对线索。" :
+        result.status === "SIZE_LIMIT" ? "当前图鉴和线索超出计算规模。" : "本次未算出可行仓，可重试。";
+      return;
+    }
+    const prices = result.count === 1 ? "仅找到 1 张仓，总价 " + num(result.min) :
+      `去重后 ${result.count} 张仓 · 中位价 ${num(result.p50)} · 中间一半 ${num(result.p25)} – ${num(result.p75)} · 样本范围 ${num(result.min)} – ${num(result.max)}`;
+    const diversity = result.seeds === 1 && result.count > 1 ? "。只解出一种摆法，价格差来自可互换的藏品" : "";
+    output.textContent = prices + diversity + (result.composition_fallback ? "。参考件数与占格无法同时满足，已仅按硬线索取样。" : "");
+    request.completed = true;
+  } catch (error) {
+    if (request === warehouseRequest && currentWarehouseRequest(request)) output.textContent = error.message;
+  }
+});
+
 bind("hidden-grade-check", async () => {
   const frame = selected, generation = epoch, current = replay;
   const grade = $("hidden-grade").value;

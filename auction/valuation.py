@@ -662,6 +662,22 @@ class ReferenceModel:
                            for key, quantity in self.quantities.items())
 
 
+def distribution(replay, index, seconds=6., *, additional_samples=None):
+    """On-demand rich-venue scenarios. Keep the live point estimate untouched."""
+    deadline = perf_counter() + seconds
+    replay = {**replay, "settings":{**replay.get("settings",{}), "valuation_prior":"rich_layout"}}
+    try:
+        model = ReferenceModel(replay, index, additional_samples=additional_samples)
+    except ReferenceSizeLimit:
+        return {"status":"SIZE_LIMIT"}
+    guide = model.run(deadline, scenarios=False)
+    if "known_value" not in guide:
+        return {"status":guide["status"]}
+    box = solver.Warehouse(replay, index, factorized=True, exact_items=True)
+    sampled = feasible_warehouse.sample_layouts(box, guide, model.layout_weights, deadline)
+    return {**sampled, "prior_rounds":model.prior_rounds}
+
+
 def estimate(replay, index, seconds=.85, *, prior=None, additional_samples=None):
     start = perf_counter()
     try:

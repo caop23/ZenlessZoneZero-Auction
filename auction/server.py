@@ -532,12 +532,15 @@ class Handler(BaseHTTPRequestHandler):
                     return vision.scan_ability_record(image, data["profile"], data["ability_record"])
                 return vision.scan_frame(image, data["profile"], data.get("templates", {}))
             return vision.scan_catalog(image, data["profile"])
-        if path in {"/api/solve", "/api/inspect", "/api/combinations", "/api/hidden-grade"}:
+        if path in {"/api/solve", "/api/inspect", "/api/combinations", "/api/hidden-grade", "/api/distribution"}:
             replay = validate_replay(data["replay"])
             index = int(data["index"])
             if index < -1 or index >= len(replay["frames"]):
                 raise ValueError("定帧索引不存在")
             seconds = max(0.05, min(20, float(data.get("seconds", 2))))
+            if path == "/api/distribution":
+                return valuation.distribution(replay, index, min(seconds, 6.),
+                                              additional_samples=self.server.library.reference_samples())
             if path == "/api/hidden-grade":
                 from .feasible_warehouse import check_hidden_grade
                 return check_hidden_grade(inspection_replay(replay,index), index, data["grade"], seconds)

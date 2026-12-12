@@ -15,6 +15,28 @@ class PurchaseHistoryTests(unittest.TestCase):
         panel=Image.new("RGB",vision.STAGE_CARD_SIZE)
         return buffer.Sample(at,panel,panel)
 
+    def test_only_confirmed_receipt_can_supply_the_extra_grade_reading(self):
+        receipt = self.sample(1)
+        receipt.bodies = (Image.new("RGB",(300,50)),)
+        raw = "所有B级藏品的总占格数为10格。"
+        def packet(text):
+            clues = vision.observed_clues(text,{"phase":"purchase","card":1})
+            return {"clues":clues,"warnings":[],"raw":text,
+                    "confirmed_cards":[{"card":1,"raw":text,"directCells":True}]}
+        with patch.object(vision,"normalize",side_effect=lambda im,p:im), \
+             patch.object(vision,"scan_stage_cards",return_value=packet(raw)), \
+             patch.object(vision,"reread_grade_cells",return_value=raw) as check:
+            _,second,_ = buffer.recover((0,receipt,[]),{})
+            self.assertEqual(second["confirmed_cards"][0]["nativeCheck"],raw)
+            self.assertIs(check.call_args.kwargs["native"],receipt.bodies[0])
+        with patch.object(vision,"stage_card_confirmed",return_value=True), \
+             patch.object(vision,"normalize",side_effect=lambda im,p:im), \
+             patch.object(vision,"scan_stage_cards",side_effect=[packet(raw),packet(raw.replace("10","12"))]), \
+             patch.object(vision,"reread_grade_cells") as check:
+            _,second,_ = buffer.recover((0,receipt,[self.sample(1.2)]),{})
+            check.assert_not_called()
+            self.assertTrue(second["warnings"])
+
     def test_purchase_proof_keeps_before_and_after_through_immediate_exit(self):
         history=buffer.PurchaseBuffer()
         with patch.object(vision,"stage_card_confirmed",return_value=False):

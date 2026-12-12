@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -24,6 +25,46 @@ class LiveTests(unittest.TestCase):
 
     def read(self, first, second=None):
         return self.game.observe(first, second or first, self.image, 1.5)
+
+    def grade_card(self, direct=True):
+        q = stage("所有C级藏品的总占格数为2格。")
+        q["confirmed_cards"] = [{"card":1,"raw":q["clues"][0]["raw"],"directCells":direct}]
+        self.game.profile.update(reference=[80,45],clues={"region":[0,0,80,45]})
+        return q
+
+    def test_single_acquired_grade_card_agrees_with_source(self):
+        q = self.grade_card()
+        with patch.object(vision,"native_card_lines",return_value=[q["raw"]]):
+            clue = self.read(stage(),q)["clues"][0]
+        self.assertTrue(clue["enabled"])
+        self.assertEqual(clue["source"]["textEvidence"]["method"],"same_frame_native")
+        self.assertIsNone(self.read(stage(),q))
+
+    def test_native_fallback_cannot_confirm_itself(self):
+        q = self.grade_card(False)
+        with patch.object(vision,"native_card_lines",return_value=[q["raw"]]):
+            self.assertFalse(self.read(stage(),q)["clues"][0]["enabled"])
+        with patch.object(vision,"native_card_lines",return_value=[q["raw"],q["raw"]]):
+            self.assertTrue(self.read(stage(),q)["clues"][0]["enabled"])
+
+    def test_single_grade_conflict_stays_pending(self):
+        q = self.grade_card()
+        with patch.object(vision,"native_card_lines",return_value=[q["raw"],q["raw"].replace("2","3")]):
+            self.assertFalse(self.read(stage(),q)["clues"][0]["enabled"])
+        with patch.object(vision,"native_card_lines") as check:
+            self.assertIsNone(self.read(stage(q["raw"].replace("2","3")),q))
+            check.assert_not_called()
+
+    def test_layout_timeout_retries_fit_without_disabling_a_valid_clue(self):
+        q = stage("所有藏品总件数为2")
+        self.game.replay["settings"]["valuation_prior"] = "rich_layout"
+        with patch.object(live.valuation,"solve_frame",side_effect=[
+                {"estimate":{"status":"UNKNOWN"}},{"estimate":{"status":"ESTIMATED","value":200}}]) as solve:
+            frame = self.read(q)
+        self.assertTrue(frame["clues"][0]["enabled"])
+        self.assertEqual(solve.call_args.args[0]["settings"]["valuation_prior"], "rich_split")
+        self.assertEqual(self.game.replay["settings"]["valuation_prior"], "rich_layout")
+        self.assertTrue(self.game.latest["estimate"]["layout_timeout"])
 
     def test_incremental_estimate_and_duplicate_cards(self):
         two = stage("所有藏品总件数为2")

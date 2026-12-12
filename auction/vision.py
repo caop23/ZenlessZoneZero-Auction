@@ -1093,6 +1093,43 @@ def scan_ability_record(source, profile, name):
             "raw": "\n".join(rows), "warnings": [] if rows else ["记录顶部尚未确认对应的角色头像。"]}
 
 
+def native_card_body(source, profile, index):
+    px, py, pw, ph = profile["clues"]["region"]
+    rw, rh = profile["reference"]
+    y = index * STAGE_CARD_STRIDE
+    bounds = ((px + 136*pw/446)*source.width/rw, (py + (y+10)*ph/441)*source.height/rh,
+              (px + 436*pw/446)*source.width/rw, (py + (y+60)*ph/441)*source.height/rh)
+    return source.crop((floor(bounds[0]),floor(bounds[1]),ceil(bounds[2]),ceil(bounds[3])))
+
+
+def reread_grade_cells(image, profile, clue, *, direct, native=None):
+    """Compare the normalized reading with the printed line in the source pixels."""
+    where = clue.get("where",{})
+    if (clue.get("kind")!="cells" or set(where)!={"rarities"} or len(where["rarities"])!=1
+            or not isinstance(clue.get("value"),int) or not 0 <= clue["value"] <= 120):
+        return None
+    if native is None:
+        native = native_card_body(image,profile,clue["source"]["card"]-1)
+    readings = []
+    for raw in native_card_lines(native,profile):
+        parsed = parse_stage_text(raw,profile["clues"].get("match_terms"))
+        if not parsed:
+            continue
+        if len(parsed)!=1 or card_terms(parsed[0])!=card_terms(clue):
+            return None
+        readings.append(raw)
+    if not direct and len(readings)==1 and where["rarities"]==["Z"]:
+        # Grayscale may lose the red Z. Re-segment the red channel, requiring
+        # the complete sentence, grade and number to parse identically.
+        red = native.getchannel("R").convert("RGB")
+        raw = next(iter(native_card_lines(red,profile)), "")
+        parsed = parse_stage_text(raw,profile["clues"].get("match_terms")) if raw else []
+        if len(parsed)==1 and card_terms(parsed[0])==card_terms(clue):
+            readings.append(raw)
+    # If the first parse already used native pixels, require both contrast passes.
+    return readings[-1] if len(readings) >= (1 if direct else 2) else None
+
+
 def scan_stage_cards(source, image, profile, *, purchase_slot=None, linked_text=False,native_body=None,expected_phase="purchase"):
     started = perf_counter()
     phase, title = stage_title(source, profile)
@@ -1135,14 +1172,11 @@ def scan_stage_cards(source, image, profile, *, purchase_slot=None, linked_text=
         source_info = {"phase":phase, "card":index+1}
         terms = profile["clues"].get("match_terms")
         recognized = observed_clues(raw, source_info, terms)
-        if all(clue["kind"] == "note" for clue in recognized):
+        direct = any(clue["kind"]!="note" for clue in recognized)
+        if not direct:
             # A downscaled or overbright card can look like a generic note.
             # Read the game's source pixels before reference-height resampling.
-            px, py, pw, ph = profile["clues"]["region"]
-            rw, rh = profile["reference"]
-            bounds = ((px + 136*pw/446)*source.width/rw, (py + (y+10)*ph/441)*source.height/rh,
-                      (px + 436*pw/446)*source.width/rw, (py + (y+60)*ph/441)*source.height/rh)
-            native = native_body if native_body is not None else source.crop((floor(bounds[0]), floor(bounds[1]), ceil(bounds[2]), ceil(bounds[3])))
+            native = native_body if native_body is not None else native_card_body(source,profile,index)
             rgb = np.asarray(native)
             for alternate in native_card_lines(native,profile):
                 parsed = observed_clues(alternate,source_info,terms)
@@ -1185,6 +1219,8 @@ def scan_stage_cards(source, image, profile, *, purchase_slot=None, linked_text=
         lines.append(raw)
         matched = sum(clue.get("parse_status") != "unparsed" for clue in recognized)
         confirmed.append({"card": index + 1, "raw": raw, "matches": matched})
+        if len(recognized)==1 and recognized[0]["kind"]=="cells" and not linked_text:
+            confirmed[-1]["directCells"] = direct
         if not matched:
             warnings.append(f"第 {index + 1} 张已确认卡片的正文需要校对。")
         clues.extend(recognized)

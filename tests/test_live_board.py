@@ -62,6 +62,27 @@ class LiveBoardTests(unittest.TestCase):
     def setUp(self):
         self.game = live.LiveRound({"profile":PROFILE,"replay":{"settings":{"rows":1,"cols":2},"catalog":[ITEM]}}, {})
 
+    def test_receipt_panel_requires_four_gutters_and_never_promotes_dashes(self):
+        reader = live_board.BoardObservations(PROFILE,{},{"rows":1,"cols":2})
+        image = screenshot(True)
+        self.assertEqual(reader.grade_panels(image,{"B"}), [MARK])
+        self.assertEqual(reader.grade_panels(image,{"S"}), [])
+        layout = {**PROFILE["board"], "reference":PROFILE["reference"]}
+        raw = {**MARK,"confidence":1,"category":"珠宝饰品","item_id":"guess"}
+        board = {"boardLayout":layout,"marks":[raw]}
+        faded = image.copy()
+        ImageDraw.Draw(faded).rectangle((101,101,178,178),fill="#1c3462",outline="#29466c",width=3)
+        self.assertEqual(reader.grade_panels(faded,{"B"},board), [])
+        ImageDraw.Draw(faded).rectangle((101,101,178,178),fill="#10172a",outline="#1b3254",width=3)
+        self.assertEqual(reader.grade_panels(faded,{"B"},board), [MARK])
+        raw["outline"] = "dashed"
+        self.assertEqual(reader.grade_panels(image,{"B"},board), [])
+        raw.pop("outline")
+        self.assertEqual(reader.grade_panels(image,{"B"},board), [MARK])
+        ImageDraw.Draw(image).rectangle((174,101,258,178),fill="#1c3462")
+        self.assertEqual(reader.grade_panels(image,{"B"},board), [])
+        self.assertTrue(live_board._joined_neighbor(image,layout,0,1))
+
     def test_change_requires_two_matching_board_images_and_a_visible_rim(self):
         reader = self.game.board_reader
         first, second = screenshot(), screenshot(True)

@@ -150,6 +150,12 @@
         </figure>
         <div id="board" class="board" aria-label="盲盒格子"></div>
         <div class="panel-foot board-foot"><span id="board-note">点击格子，查看该位置的候选藏品。</span><div><span class="rarity c">C</span><span class="rarity b">B</span><span class="rarity a">A</span><span class="rarity s">S</span><span class="rarity z">Z</span></div></div>
+        <details id="warehouse-scenarios">
+          <summary>富豪场 · 多仓估价</summary>
+          <p class="muted">按当前帧已采用的线索生成不同摆法。分位数只描述这批样本，不代表开出概率或价格上下限。</p>
+          <button id="sample-warehouses" type="button">计算多仓分布</button>
+          <p id="warehouse-result" aria-live="polite"></p>
+        </details>
         <details><summary>核验未定位区的品质</summary>
           <label>品质 <select id="hidden-grade"><option>S</option><option>Z</option><option>A</option><option>B</option><option>C</option></select></label>
           <button id="hidden-grade-check" type="button">检验有无两种摆法</button>

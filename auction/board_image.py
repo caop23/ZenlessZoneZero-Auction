@@ -187,6 +187,17 @@ def _identify(image, layout, marks, catalog, normalized):
             overlapping = [m for m in marks if cells.intersection(_footprint(m))]
             if all(m in partial and _footprint(m) <= cells for m in overlapping):
                 repairs.append(panel)
+    # A detailed sprite can resemble dashed strokes on a downscaled tile.
+    # Require a continuous outer panel AND an independent catalog match.
+    if normalized is not None and any(m.get("outline")=="dashed" for m in marks):
+        for panel in bright_board.read(normalized,layout["region"],layout["grid"],{},min_light=90):
+            cells = _footprint(panel)
+            overlapping = [m for m in marks if cells.intersection(_footprint(m))]
+            if (any(m.get("outline")=="dashed" for m in overlapping)
+                    and all(_footprint(m)<=cells and (m.get("outline")=="dashed" or m in partial)
+                            for m in overlapping)
+                    and not any(cells.intersection(_footprint(m)) for m in repairs)):
+                repairs.append(panel)
     # A fragment and its proposed replacement may have the same anchor.
     # Only dimensioned, solid detections enter the matcher, and replacements
     # are tested independently of the grade guessed inside any fragment.

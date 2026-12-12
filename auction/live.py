@@ -94,6 +94,7 @@ class LiveRound:
         self.board_reader = live_board.BoardObservations(self.profile, self.templates, self.replay.get("settings", {}),
                                                         self.replay["catalog"])
         self.known_board = {}
+        self.cell_grades = set()
         self.last_board_read = None
         self.mark_checks = live_board.MarkChecks()
         self.ability = opening_capture.AbilityObservation()
@@ -225,7 +226,16 @@ class LiveRound:
             return True
 
         def solve():
-            return valuation.solve_frame(self.replay,index,.85,proof=False,additional_samples=self.samples)
+            result = valuation.solve_frame(self.replay,index,.85,proof=False,additional_samples=self.samples)
+            if (result["estimate"]["status"] == "UNKNOWN"
+                    and self.replay.get("settings",{}).get("valuation_prior") == "rich_layout"):
+                # An expired packing search says nothing about whether the
+                # acquired card is contradictory. Retry the cheaper fit first.
+                settings = {**self.replay["settings"], "valuation_prior":"rich_split"}
+                result = valuation.solve_frame({**self.replay,"settings":settings},index,.85,
+                                               proof=False,additional_samples=self.samples)
+                result["estimate"]["layout_timeout"] = True
+            return result
 
         numeric = [c for c in frame["clues"] if c["enabled"] and vision.body_fact(c)]
         result = solve()
@@ -312,7 +322,18 @@ class LiveRound:
                     (linked is not None and not linked < set(map(tuple, board_change["targets"])))
                     or key in self.conflicts or any(clue_key(other) == key for other in clues)):
                 continue
-            independent = bool(previous and vision.body_fact(clue))
+            reread = None
+            if (not previous and valid_read(clue) and phase in vision.PHASE_TEXT and image is not None
+                    and not any(k[0]==slot for k in verified)
+                    and slot not in second.get("conflictingSlots",())):
+                for card in second.get("confirmed_cards",()):
+                    if ("directCells" in card and card["card"]==slot and card["raw"]==clue.get("raw")):
+                        if not evidence:
+                            reread = vision.reread_grade_cells(image,self.profile,clue,direct=card["directCells"])
+                        elif slot==evidence.get("slot") and evidence.get("phase")==phase:
+                            reread = card.get("nativeCheck")
+                        break
+            independent = bool((previous or reread) and vision.body_fact(clue))
             enabled = bool(independent or transition)
             corroborated = bool(previous and clue["kind"] != "note")
             if not enabled and key in self.pending and not (corroborated and key not in self.verified_text):
@@ -323,6 +344,8 @@ class LiveRound:
                 source["textEvidence"] = {"readings":[c.get("raw",c.get("text","")) for c in (previous,clue)]}
                 if all("readAt" in packet for packet in (first,second)):
                     source["textEvidence"]["times"] = [round(packet["readAt"],2) for packet in (first,second)]
+            if reread:
+                source["textEvidence"] = {"method":"same_frame_native","readings":[clue["raw"],reread]}
             if transition:
                 clue = {**clue, "targets":board_change["targets"]}
                 source.update(round=board_change["round"], association={"method":association_method,
@@ -389,12 +412,14 @@ class LiveRound:
             clues.extend(self.outline_review.observe({"phase":phase,"time":elapsed,"yeSkill":skill_now,
                          "evidenceTime":second.get("evidenceTime",elapsed),
                          "marks":board.get("stable",()) if board else (),"clues":clues},self.profile,image))
-        if not (clues or board_changed or retry_marks or second.get("ability") or rules or local_rules or identity_rules or grade_rules or exclusions or ye_rules
+        if not (clues or second.get("gradePanels") or board_changed or retry_marks or second.get("ability") or rules or local_rules or identity_rules or grade_rules or exclusions or ye_rules
                 or ye_board_changed or delta_due or skill_categories(skill_now) != prior_categories):
             return None
         frame = {"id": uuid4().hex, "label": second["phase_text"] or "实时线索", "time": round(elapsed, 2),
                  "phase": second["phase"], "raw": second["raw"], "marks": [], "clues": clues,
                  "reviewed": False, "warnings": list(second["warnings"]), "image": screenshot_uri(image) if image is not None else ""}
+        if second.get("singleRead") and any(not c["enabled"] for c in clues):
+            frame["warnings"].append("这张卡仅有一次清晰读数，已保留原图待核对。")
         if self.ye.active:
             frame["yeSkill"] = skill_now
         if second.get("ability"):
@@ -434,11 +459,21 @@ class LiveRound:
                     attached.update(enabled=keep,targets=[],live_status="已采用正文，位置待核对" if keep else "正文已确认，位置待核对")
                     attached["source"].pop("association",None)
                     board_change.update(status="uncertain",targets=[],reason="对应位置尚未通过整盘可行性检查")
+        new_grades = {c["where"]["rarities"][0] for c in clues if c["enabled"] and c["kind"]=="cells"
+                      and set(c.get("where",{}))=={"rarities"} and len(c["where"]["rarities"])==1}
+        extra_panels = second.get("gradePanels",[])
+        if not evidence and (board_changed or new_grades):
+            extra_panels = self.board_reader.grade_panels(image,self.cell_grades | new_grades,board,self.known_board)
+        if board is None and extra_panels:
+            delta = live_board.updates(extra_panels,self.known_board)
+            if delta:
+                self.adopt_marks(frame,index,delta,elapsed)
         if board is not None:
             frame["boardLayout"] = board["boardLayout"]
             frame["warnings"].extend(board["warnings"])
             self.last_board_read = board_key
-            new_marks = live_board.updates(board["stable"], self.known_board)
+            # The ordinary two-frame reading always takes precedence.
+            new_marks = live_board.updates([*extra_panels,*board["stable"]], self.known_board)
             if exclusions:
                 by_pos = {(m["row"],m["col"]):dict(m) for m in new_marks}
                 stable = {(m["row"],m["col"]):m for m in board["stable"]}
@@ -550,6 +585,8 @@ class LiveRound:
             key = clue_key(clue)
             if clue["enabled"]:
                 self.seen.add(key)
+                if clue["kind"]=="cells":
+                    self.cell_grades.update(new_grades.intersection(clue.get("where",{}).get("rarities",())))
                 self.pending.discard(key)
             elif key not in self.seen:
                 self.pending.add(key)
@@ -735,8 +772,7 @@ def monitor(config, library, output, stop, messages, commands, manual, ability_c
 
     def record_single(reading, image, elapsed):
         if reading.get("phase") and reading["clues"]:
-            unverified = {**reading, "warnings":[*reading["warnings"], "这张卡仅有一次清晰读数，已保留原图待核对。"]}
-            record_scan({**reading,"clues":[]}, unverified, image, elapsed)
+            record_scan({**reading,"clues":[]}, {**reading,"singleRead":True}, image, elapsed)
 
     def recover_purchases(until, *, flush=False):
         if not screens or len(game.replay["frames"]) >= 299:
@@ -1124,7 +1160,9 @@ def monitor(config, library, output, stop, messages, commands, manual, ability_c
                 pair_ready = eligible and previous is not None and (similar(sig, previous) or
                              (phase in vision.PHASE_TEXT and phase == prior_phase))
                 if primed_image is not None and (primed_image is not prior_image or not pair_ready):
-                    finish_single(wait=pair_ready)
+                    # A new receipt must not lose its OCR slot to a still-running
+                    # scan of the previous stage. Capture continues independently.
+                    finish_single(wait=pair_ready or (eligible and collecting))
                 if pair_ready:
                     if primed_image is prior_image:
                         first = primed.result()
@@ -1137,7 +1175,8 @@ def monitor(config, library, output, stop, messages, commands, manual, ability_c
                                    if second.get("phase") == first.get("phase")}
                     vanished = [c for c in first["clues"] if (c["source"]["card"],clue_key(c)) not in visible_now]
                     if vanished:
-                        record_single({**first,"clues":vanished}, prior_image, prior_at)
+                        conflicts = {slot for slot,_ in visible_now}
+                        record_single({**first,"clues":vanished,"conflictingSlots":conflicts}, prior_image, prior_at)
                     same_stage = bool(second.get("phase") and first.get("phase") == second["phase"])
                     if same_stage:
                         need_new_play = False
@@ -1156,6 +1195,14 @@ def monitor(config, library, output, stop, messages, commands, manual, ability_c
                     primed_image = image
                     primed_at = captured_at
                     primed = reader.submit(scan, image)
+                    if screens and collecting:
+                        # The capture thread keeps buffering while this confirmed
+                        # receipt is read. Reuse its OCR for the normal pair.
+                        receipt = primed.result()
+                        totals = [c for c in receipt["clues"] if c["kind"]=="cells"
+                                  and c.get("where",{}).get("rarities")]
+                        if totals:
+                            record_single({**receipt,"clues":totals},image,captured_at)
                 if next_signals and not need_new_play:
                     start_web_round()
                     record_signals(next_signals,captured_at)
@@ -1168,8 +1215,18 @@ def monitor(config, library, output, stop, messages, commands, manual, ability_c
                     if record and len(game.replay["frames"]) < 299:
                         record_scan(*record, image, captured_at)
                     board = game.board_reader.pair(prior_image, image, board_phase) if not (waiting_final or need_new_play or banner or primed_image is image) else None
-                    if board is not None and second_scan is None:
+                    # At a round boundary there is no same-stage pair. Check
+                    # only strong grade panels already covered by a cell total.
+                    panels = []
+                    if (board is None and game.cell_grades and collecting and not (waiting_final or need_new_play or banner)
+                            and (phase != prior_phase or primed_image is image)):
+                        panels = game.board_reader.grade_panels(image,game.cell_grades,known=game.known_board)
+                        if not live_board.updates(panels,game.known_board):
+                            panels = []
+                    if (board is not None or panels) and second_scan is None:
                         first_scan = second_scan = {"phase":"board","phase_text":"棋盘观察","clues":[],"raw":"","warnings":[]}
+                    if panels:
+                        second_scan = {**second_scan,"gradePanels":panels}
                     if second_scan is not None and len(game.replay["frames"]) < 299:
                         record_scan(first_scan, second_scan, image, captured_at, board,
                                     (prior_image,prior_at) if board is not None else None)

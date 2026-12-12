@@ -144,6 +144,17 @@ def recover(event,profile):
             best,evidence = reading,other
     if not best["clues"]:
         return None
+    # Only the actual receipt can independently confirm a numeric clue.
+    # A neighbouring offer, or conflicting reads, must remain pending.
+    if best is primary and len(reads)==1 and len(primary["clues"])==1:
+        card = primary["confirmed_cards"][0]
+        if "directCells" in card:
+            check = vision.reread_grade_cells(anchor.image,profile,primary["clues"][0],
+                                             direct=card["directCells"],
+                                             native=anchor.bodies[slot] if anchor.bodies else None)
+            if check:
+                card["nativeCheck"] = check
+                return {**best,"clues":[]},best,evidence
     best = {**best,"warnings":[*best["warnings"],"这张卡只取得一次清晰读数，待核对。"]}
     return {**best,"clues":[]},best,evidence
 
