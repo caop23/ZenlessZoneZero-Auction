@@ -19,6 +19,89 @@ def item(key, price, grade="A", width=1, height=1):
             "width": width, "height": height}
 
 
+class WarehouseExtentTests(unittest.TestCase):
+    def setUp(self):
+        self.replay = {
+            "settings": {"rows": 10, "cols": 12, "valuation_prior": "rich"},
+            "catalog": [item("small", 100), item("wide", 300, width=2)],
+            "frames": [{"marks": [{"row": n//12+1, "col": n%12+1, "item_id": "wide"}
+                                  for n in range(0, 94, 2)]}],
+        }
+
+    def test_packed_prefix_is_a_revisable_price_not_a_proof(self):
+        r = self.replay
+        r["frames"].append({"marks":[{"row": 9, "col": 1, "item_id": "small"}]})
+        first = valuation.cached_estimate(r, 0)
+        self.assertEqual((first["extent_basis"], first["cells"], first["hidden_value"]), ("packed",94,0))
+        self.assertEqual(first["value"], 47*300)
+        self.assertTrue(solver.preview_cell(r, 0, 8, 11)["unresolved"])
+        self.assertTrue(solver.inspect_cell(r, 0, 8, 11, 2)["proven"])
+        after = valuation.cached_estimate(r, 1)
+        self.assertIsNone(after["extent_basis"])
+        self.assertGreaterEqual(after["cells"], 97)
+        self.assertFalse(r["frames"][0].get("clues"))
+        r["frames"][0]["clues"] = [{"kind":"note", "text":"备注"}]
+        self.assertEqual(valuation.estimate(r, 0)["value"], first["value"])
+
+    def test_layout_and_scenarios_follow_the_pricing_scope(self):
+        r = self.replay
+        r["settings"]["valuation_prior"] = "rich_layout"
+        result = valuation.estimate(r, 0, 2)
+        self.assertEqual((result["cells"],result["hidden_value"]), (94,0))
+        sample = valuation.distribution(r, 0, 2)
+        self.assertEqual((sample["min"], sample["max"]), (47*300, 47*300))
+
+    def test_dark_tail_is_not_empty_by_default(self):
+        r = self.replay
+        for key,extra in [("count", 48), ("value", 47*300+100)]:
+            r["frames"][0]["clues"] = [{"kind":key, "value":extra}]
+            result = valuation.estimate(r, 0)
+            self.assertIsNone(result["extent_basis"])
+            self.assertGreater(result["hidden_value"], 0)
+        del r["frames"][0]["clues"]
+        r["settings"]["prefix"] = False
+        self.assertIsNone(valuation.estimate(r, 0)["extent_basis"])
+        r["settings"]["prefix"] = True
+        marks = r["frames"][0]["marks"]
+        marks[-1] = {"row":8, "col":9, "outline":"dashed", "width":1, "height":1}
+        self.assertIsNone(valuation.estimate(r, 0)["extent_basis"])
+        marks.pop(1)
+        self.assertIsNone(valuation.estimate(r, 0)["extent_basis"])
+
+    def test_explicit_boundary_applies_to_the_whole_shape(self):
+        r = self.replay
+        r["frames"] = [{"clues":[{"kind":"cells","value":94}]}]
+        for query in (solver.preview_cell, lambda *args: solver.inspect_cell(*args, 2)):
+            result = query(r, 0, 8, 11)
+            self.assertFalse(result["proven"] + result["unresolved"])
+        self.assertEqual(solver.preview_cell(r,0,8,10)["empty"], "excluded")
+        # A wide item may end on C10 but cannot start there.
+        r["frames"][0]["marks"] = [{"row":8, "col":10, "outline":"dashed"}]
+        self.assertEqual([i["id"] for i in solver.preview_cell(r,0,8,10)["unresolved"]], ["small"])
+        self.assertEqual(valuation.estimate(r,0)["extent_basis"], "clue")
+        r["settings"]["prefix"] = False
+        self.assertTrue(solver.preview_cell(r,0,8,11)["unresolved"])
+
+    def test_partial_rich_board_dampens_but_preserves_hidden_area(self):
+        r = self.replay
+        r["frames"][0]["marks"] = r["frames"][0]["marks"][::2]
+        with patch.object(valuation, "SETTLEMENTS", {"other": {("A", 2): [300]*55}}):
+            result = valuation.estimate(r, 0)
+        self.assertIsNone(result["extent_basis"])
+        self.assertGreater(result["hidden_value"], 0)
+        self.assertGreaterEqual(result["cells"], 94)
+        self.assertLess(result["area_target"], 105)
+
+    def test_only_exhaustive_totals_define_a_hard_limit(self):
+        partial = [{"kind":"cells","value":94 if q=="A" else 0, "where":{"rarities":[q]}}
+                   for q in solver.RARITIES]
+        self.assertIsNone(solver.prefix_limit({},partial[:-1],120))
+        self.assertIsNone(solver.prefix_limit({},partial[:-1]+[partial[0]],120))
+        self.assertEqual(solver.prefix_limit({},partial,120),94)
+        partial[0]["where"]["categories"] = ["test"]
+        self.assertIsNone(solver.prefix_limit({},partial,120))
+
+
 class ReferenceTests(unittest.TestCase):
     def test_distribution_preserves_fixed_art_and_ignores_later_frames(self):
         replay = {"settings":{"rows":1,"cols":2,"valuation_prior":"catalog"},

@@ -705,13 +705,24 @@ function renderBoard() {
   const blank = anchors.size ? "虚线标出物品左上角，点击可查看可能占几格。" :
     mode === "observed" ? "点击格子，查看该位置的候选藏品。" :
     layout.length ? "这是可行盘面中的一个例子，点击格子可查询其他可能。" : "当前帧尚未找到可行盘面。";
-  $("board-note").textContent = jointMode ? "点击棋格加入组合，再点一次移除。最多可选 6 格。" : blank;
+  const estimate = mode === "observed" ? working()?.estimate : null;
+  const extent = Number.isFinite(estimate?.value) && ["packed","clue"].includes(estimate.extent_basis)
+    && Number.isInteger(estimate.cells) && estimate.cells >= 0 && estimate.cells < rows*cols ? estimate.cells : null;
+  const packed = estimate?.extent_basis === "packed";
+  const note = extent !== null ? (packed ?
+    `前 ${extent} 格连续占满，暂估到 R${Math.ceil(extent/cols)} C${(extent-1)%cols+1}。斜纹区 ${rows*cols-extent} 格暂不计价，仍可查候选。` :
+    `线索确定共占 ${extent} 格，斜纹区 ${rows*cols-extent} 格为空。`) :
+    (activeArchive && estimate?.hidden_value > 0 && !("extent_basis" in estimate) ?
+      "这是旧版保存的估价。点击「计算当前帧」可按新仓位规则重算。" : blank);
+  $("board-note").textContent = jointMode ? "点击棋格加入组合，再点一次移除。最多可选 6 格。" : note;
   let cells = "";
   for (let r=1;r<=rows;r++) for(let c=1;c<=cols;c++) {
     const key = r+","+c;
     const order=jointMode ? jointCells.findIndex(cell=>cell.join(",")===key) : -1;
     const active = jointMode ? order>=0 : selectedCell?.join(",") === key;
-    cells += `<button class="grid-cell ${active?"selected":""}" data-cell="${key}" aria-label="第 ${r} 行第 ${c} 列${anchors.has(key)?"，轮廓未知的物品左上角":""}" aria-pressed="${active}">${order<0?"":`<span class="pin-number">${order+1}</span>`}</button>`;
+    const outside = extent !== null && (r-1)*cols+c > extent;
+    const tailLabel = outside ? (packed ? "，暂不计价" : "，线索确定为空") : "";
+    cells += `<button class="grid-cell ${outside?"warehouse-tail ":""}${active?"selected":""}" data-cell="${key}" aria-label="第 ${r} 行第 ${c} 列${tailLabel}${anchors.has(key)?"，轮廓未知的物品左上角":""}" aria-pressed="${active}">${order<0?"":`<span class="pin-number">${order+1}</span>`}</button>`;
   }
   const pieces = layout.map(item => {
     const known = replay.catalog.find(entry=>entry.id===(item.item_id || item.id));
@@ -3292,7 +3303,8 @@ bind("sample-warehouses", async () => {
     const prices = result.count === 1 ? "仅找到 1 张仓，总价 " + num(result.min) :
       `去重后 ${result.count} 张仓 · 中位价 ${num(result.p50)} · 中间一半 ${num(result.p25)} – ${num(result.p75)} · 样本范围 ${num(result.min)} – ${num(result.max)}`;
     const diversity = result.seeds === 1 && result.count > 1 ? "。只解出一种摆法，价格差来自可互换的藏品" : "";
-    output.textContent = prices + diversity + (result.composition_fallback ? "。参考件数与占格无法同时满足，已仅按硬线索取样。" : "");
+    const scope = result.extent_basis === "packed" ? "以连续占满的区域为估价范围。" : "";
+    output.textContent = scope + prices + diversity + (result.composition_fallback ? "。参考件数与占格无法同时满足，已仅按硬线索取样。" : "");
     request.completed = true;
   } catch (error) {
     if (request === warehouseRequest && currentWarehouseRequest(request)) output.textContent = error.message;

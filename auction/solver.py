@@ -821,6 +821,24 @@ def propagate_spatial_facts(items, choices, owners, restricted, totals, clues, r
     return changed
 
 
+def prefix_limit(settings, clues, capacity):
+    """Only an exhaustive area measurement can truncate the row-major candidate board."""
+    if not settings.get("prefix", True):
+        return None
+    totals, grades = [], {}
+    for clue in clues:
+        if clue["kind"] != "cells":
+            continue
+        where = clue.get("where") or {}
+        if not where:
+            totals.append(nonnegative_int(clue["value"]))
+        elif set(where) == {"rarities"} and len(where["rarities"]) == 1:
+            grades[where["rarities"][0]] = nonnegative_int(clue["value"])
+    if all(q in grades for q in RARITIES):
+        totals.append(sum(grades[q] for q in RARITIES))
+    return min(capacity, *totals) if totals else None
+
+
 def inspection_geometry(items, marks, clues, rows, cols, extent_cap=None):
     """Use confirmed clue anchors and complete reveals in the spatial preview and estimate."""
     requirements = defaultdict(list)
@@ -1478,7 +1496,7 @@ def tighten_bounds(box, replay, index, low, high, seconds):
     return projected, fallback
 
 
-def cell_options(items, owners, choices, restricted, rows, cols, row, col):
+def cell_options(items, owners, choices, restricted, rows, cols, row, col, extent_cap=None):
     if not (1 <= row <= rows and 1 <= col <= cols):
         raise ValueError("查询坐标超出棋盘")
     selected = (row, col)
@@ -1486,8 +1504,12 @@ def cell_options(items, owners, choices, restricted, rows, cols, row, col):
     options = {}
     for identifier, item in items.items():
         positions = []
+        if extent_cap is not None:
+            last_origin = extent_cap - max(dr*cols+dc for dr,dc in item["cells"])
         for dr, dc in ((0, 0),) if selected in choices else item["cells"]:
             anchor = (row - dr, col - dc)
+            if extent_cap is not None and (anchor[0]-1)*cols + anchor[1] > last_origin:
+                continue
             if identifier in restricted and anchor not in restricted[identifier]:
                 continue
             if anchor in allowed and identifier not in allowed[anchor]:
@@ -1509,10 +1531,12 @@ def preview_cell(replay, index, row, col):
     rows, cols = board_dimensions(settings)
     items = available_catalog(replay, settings)
     marks, clues = load_state(replay.get("frames", []), index)
-    owners, choices, restricted = inspection_geometry(items, marks, clues, rows, cols)
-    options = cell_options(items, owners, choices, restricted, rows, cols, row, col)
+    cap = prefix_limit(settings, clues, rows*cols)
+    owners, choices, restricted = inspection_geometry(items, marks, clues, rows, cols, cap)
+    options = cell_options(items, owners, choices, restricted, rows, cols, row, col, cap)
     selected = (row, col)
-    occupied = selected in owners or (settings.get("prefix", True) and any(selected < p for p in owners))
+    occupied = (selected in owners or (cap is not None and (row-1)*cols+col <= cap)
+                or (settings.get("prefix", True) and any(selected < p for p in owners)))
     excluded = [key for key in items if key not in options]
     return {"proven": [], "unresolved": [item_summary(items[key]) for key in options],
             "local_excluded_count":len(excluded),
@@ -1533,9 +1557,9 @@ def inspect_cell(replay, index, row, col, seconds, remaining_ids=None, check_emp
     start = perf_counter()
     anchor = (row, col)
     box = Warehouse(replay, index, factorized=True, query_cells=[anchor])
-    _, clues = load_state(replay.get("frames", []), index)
-    owners, choices, restricted = inspection_geometry(box.possible_items, box.marks, clues, box.rows, box.cols)
-    options = cell_options(box.possible_items, owners, choices, restricted, box.rows, box.cols, row, col)
+    cap = prefix_limit(replay.get("settings", {}), box.clues, box.capacity)
+    owners, choices, restricted = inspection_geometry(box.possible_items, box.marks, box.clues, box.rows, box.cols, cap)
+    options = cell_options(box.possible_items, owners, choices, restricted, box.rows, box.cols, row, col, cap)
     entries = box.at.get(anchor, box.targets.get(anchor, box.cover[anchor]))
     remaining = {key: [] for key in options}
     placements = {}

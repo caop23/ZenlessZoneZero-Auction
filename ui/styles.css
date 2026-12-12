@@ -123,6 +123,7 @@ h3 {font-size:.88rem; font-weight:620}
 #observation-history .actions {margin-top:8px;max-height:165px;overflow:auto}
 .board {margin:14px auto; width:min(calc(100% - 30px),560px); position:relative; display:grid; gap:3px; aspect-ratio:12 / 10; isolation:isolate}
 .board .grid-cell {padding:0; min-width:0; border:1px solid #3a362d; background:#131310; border-radius:4px}
+.board .grid-cell.warehouse-tail {background:repeating-linear-gradient(135deg,#131310 0 6px,#29271f 6px 8px)}
 .board .grid-cell:hover {background:#3e3526}
 .board .grid-cell.selected {outline:2px solid #e6faff; outline-offset:-2px; position:relative; z-index:2; background:transparent; box-shadow:inset 0 0 0 3px #102025}
 .board .grid-cell.selected::after,.editor-highlight.focused::after {content:""; position:absolute; inset:0; border:2px solid #54cef6; border-radius:inherit; pointer-events:none; animation:board-focus-pulse 1.25s ease-out 3 both}

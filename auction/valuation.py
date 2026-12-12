@@ -9,6 +9,7 @@ from threading import Lock
 from time import perf_counter
 
 from ortools.linear_solver import pywraplp
+from ortools.sat.python import cp_model
 
 from . import feasible_warehouse, solver
 from . import warehouse_prior
@@ -245,6 +246,26 @@ def pair_hull(pairs):
     return chain(pairs)[:-1] + chain(reversed(pairs))[:-1]
 
 
+def packed_prefix(replay, index, owners, choices, end, cols, capacity):
+    """A possible short warehouse is a pricing hypothesis, never an exclusion."""
+    # Require a substantial, gapless run. An unresolved outline at the edge
+    # can still extend into the dark rows, even when its origin is known.
+    if end != len(owners) or end >= capacity or end < 2*cols or 3*end < 2*capacity:
+        return False
+    if any(len(origins) != 1 for origins in owners.values()):
+        return False
+    for (r,c), pool in choices.items():
+        if not pool or any(owners.get((r+dr,c+dc)) != {(r,c)}
+                           for item in pool for dr,dc in item["cells"]):
+            return False
+    # Counts, totals and averages can require an extra item. Require a real
+    # integer witness before suppressing the prior for the unobserved tail.
+    box = solver.Warehouse(replay, index, factorized=True, exact_items=True)
+    box.model.add(sum(box.fill) == end)
+    search = solver.inspection_solver(.15)
+    return search.solve(box.model) in (cp_model.FEASIBLE, cp_model.OPTIMAL)
+
+
 class ReferenceModel:
     """Continuous inventory projection with spatial constraints for known anchors."""
 
@@ -255,10 +276,22 @@ class ReferenceModel:
         self.prefix = settings.get("prefix", True)
         items = solver.available_catalog(replay, settings)
         marks, clues = solver.load_state(replay.get("frames", []), index)
-        full_area_clues = [solver.nonnegative_int(clue["value"]) for clue in clues
-                           if clue["kind"] == "cells" and not clue.get("where")]
-        extent_cap = min(self.capacity, *full_area_clues) if self.prefix and full_area_clues else None
+        extent_cap = solver.prefix_limit(settings, clues, self.capacity)
+        self.extent_basis = "clue" if extent_cap is not None else None
         owners, self.choices, restricted = solver.inspection_geometry(items, marks, clues, rows, cols, extent_cap)
+        self.minimum = int(settings.get("min_items", 1))
+        if not 0 <= self.minimum <= self.capacity:
+            raise ValueError("最少件数须在棋盘容量以内")
+        self.lower_area = max(self.minimum, len(owners),
+                              max((index_in_prefix(pos, cols) for pos in owners), default=0) if self.prefix else 0)
+        if self.prefix and extent_cap is None and packed_prefix(
+                replay, index, owners, self.choices, self.lower_area, cols, self.capacity):
+            extent_cap = self.lower_area
+            self.extent_basis = "packed"
+            # Repeat spatial propagation with the provisional boundary only
+            # inside this pricing model. The replay and proof inputs stay intact.
+            clues = [*clues, {"kind":"cells", "value":extent_cap}]
+            owners, self.choices, restricted = solver.inspection_geometry(items, marks, clues, rows, cols, extent_cap)
         # Fixed groups already have one category after geometry propagation.
         # For ambiguous groups only the shared category is an integer decision.
         links = solver.category_links(clues)
@@ -266,11 +299,6 @@ class ReferenceModel:
         self.ambiguous_groups = [(turn,group) for turn,group in links
                                  if (len(group) > 1 or (turn is not None and skill_rounds > 1)) and
                                  len({item["category"] for item in self.choices[group[0]]}) > 1]
-        self.minimum = int(settings.get("min_items", 1))
-        if not 0 <= self.minimum <= self.capacity:
-            raise ValueError("最少件数须在棋盘容量以内")
-        self.lower_area = max(self.minimum, len(owners),
-                              max((index_in_prefix(pos, cols) for pos in owners), default=0) if self.prefix else 0)
         if prior is None:
             areas, prices, reliability = select_prior(replay, rows, cols, self.lower_area, clues, additional_samples)
         else:
@@ -292,10 +320,19 @@ class ReferenceModel:
             located = warehouse_prior.anchor_price_weights(items, self.choices, historical, weights)
             hidden_weights = warehouse_prior.remaining_weights(items, weights, self.choices, located, historical)
             weights = located
-            if self.prefix:
-                self.area_target, self.area_spread = warehouse_prior.occupied_extent(
+        if areas and self.prefix and extent_cap is None and prior is None:
+            # A sparse board or a last row already near the historical center
+            # gives little evidence of a short warehouse. Never lengthen it.
+            mode = settings.get("valuation_prior")
+            split = mode in {"rich_split", "rich_layout"}
+            if split or (mode == "rich" and len(self.choices) >= cols and self.lower_area < self.area_target):
+                target, width = warehouse_prior.occupied_extent(
                     areas, reliability, self.lower_area, len(self.choices), self.area_target,
                     self.area_spread, self.capacity)
+                if split or target < self.area_target:
+                    self.area_target, self.area_spread = target, width
+        if extent_cap is not None:
+            self.area_target = extent_cap
         if settings.get("valuation_prior") == "rich_layout":
             self.layout_weights = weights, hidden_weights
         marked_ids = {mark["item_id"] for mark in marks.values() if "item_id" in mark}
@@ -574,6 +611,12 @@ class ReferenceModel:
                 suffix = new_suffix
             self.lp.Add(self.lp.Sum(item["area"] * q for item, q in group) <= self.capacity * suffix)
 
+    def pricing_box(self, replay, index):
+        box = solver.Warehouse(replay, index, factorized=True, exact_items=True)
+        if self.extent_basis == "packed":
+            box.model.add(sum(box.fill) == self.lower_area)
+        return box
+
     def run(self, deadline, *, scenarios=True):
         # Presolve could eliminate the carry and recombine the original row.
         parameters = "use_dual_simplex: true preprocessor_zero_tolerance: 1e-13"
@@ -673,9 +716,9 @@ def distribution(replay, index, seconds=6., *, additional_samples=None):
     guide = model.run(deadline, scenarios=False)
     if "known_value" not in guide:
         return {"status":guide["status"]}
-    box = solver.Warehouse(replay, index, factorized=True, exact_items=True)
+    box = model.pricing_box(replay, index)
     sampled = feasible_warehouse.sample_layouts(box, guide, model.layout_weights, deadline)
-    return {**sampled, "prior_rounds":model.prior_rounds}
+    return {**sampled, "prior_rounds":model.prior_rounds, "extent_basis":model.extent_basis}
 
 
 def estimate(replay, index, seconds=.85, *, prior=None, additional_samples=None):
@@ -690,7 +733,7 @@ def estimate(replay, index, seconds=.85, *, prior=None, additional_samples=None)
     layout_mode = replay.get("settings", {}).get("valuation_prior") == "rich_layout"
     result = model.run(start + seconds, scenarios=False) if layout_mode else model.run(start + seconds)
     if layout_mode and "known_value" in result:
-        box = solver.Warehouse(replay, index, factorized=True, exact_items=True)
+        box = model.pricing_box(replay, index)
         guide = result
         result = feasible_warehouse.find_layout(box, max(.001, start+seconds-perf_counter()),
                                                 reference=guide, weights=model.layout_weights)
@@ -699,7 +742,7 @@ def estimate(replay, index, seconds=.85, *, prior=None, additional_samples=None)
                 result.update(low=result["value"], high=result["value"])
     return {**result, "method": "feasible_warehouse" if layout_mode else "inventory_reference_v1", "prior_rounds": model.prior_rounds,
             "area_target": round(model.area_target, 1), "area_minimum": model.lower_area,
-            "area_capacity": model.upper_area,
+            "area_capacity": model.upper_area, "extent_basis": model.extent_basis,
             "starting_value": round(model.starting_value),
             "catalog_size": model.catalog_size, "variables": model.lp.NumVariables(), "price_buckets": model.price_buckets,
             "build_seconds": round(build, 4),
